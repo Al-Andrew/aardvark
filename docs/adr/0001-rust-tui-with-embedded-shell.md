@@ -1,0 +1,3 @@
+# Build a Rust TUI with an embedded shell
+
+Aardvark will be a native Rust terminal user interface for Linux and Windows, with two file panels and the user's configured shell running concurrently through PTY/ConPTY and a terminal-state engine. Rust was chosen over C++ and Zig for its combination of memory safety, cross-platform libraries, and packaging; the application will reuse an existing shell rather than implement shell syntax. The terminal engine stays behind an internal interface so the initially favored Rust implementation can later be replaced by a stable `libghostty-vt` without changing application behavior.
