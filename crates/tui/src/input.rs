@@ -378,6 +378,9 @@ fn is_global_command(command: &Command) -> bool {
             | Command::GrowShell
             | Command::ShrinkShell
             | Command::SyncShellToPanel
+            | Command::ConfirmOperation
+            | Command::SkipConflicts
+            | Command::CancelOperation
     )
 }
 

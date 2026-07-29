@@ -1,5 +1,8 @@
 use aardvark_core::{
-    application::{ApplicationState, FocusTarget, PanelId, PanelModel},
+    application::{
+        ApplicationState, FileOperationKind, FocusTarget, OperationPrompt, OperationStatus,
+        PanelId, PanelModel,
+    },
     location::{Entry, EntryKind},
 };
 use aardvark_terminal::state::{GridSnapshot, TerminalColor};
@@ -81,6 +84,104 @@ pub fn render_with_shell_status(
             application.focus() == FocusTarget::Shell,
             theme,
         );
+    }
+    if let Some(operation) = application.operation() {
+        render_operation(frame, operation, theme);
+    }
+}
+
+fn render_operation(frame: &mut Frame<'_>, operation: &OperationStatus, theme: &Theme) {
+    let area = frame.area();
+    let height = area.height.min(3);
+    let area = Rect::new(
+        area.x,
+        area.y.saturating_add(area.height.saturating_sub(height)),
+        area.width,
+        height,
+    );
+    let text = match operation {
+        OperationStatus::Prompt(OperationPrompt::ConfirmMove { entries }) => {
+            format!("Move {entries} selected entries? [y] confirm  [esc] cancel")
+        }
+        OperationStatus::Prompt(OperationPrompt::ResolveConflicts { names }) => {
+            let first = names
+                .first()
+                .map(|name| name.to_string_lossy())
+                .unwrap_or_default();
+            format!(
+                "{} conflict(s), including '{first}': [y] replace  [s] skip  [esc] cancel",
+                names.len()
+            )
+        }
+        OperationStatus::Running {
+            kind,
+            source_name,
+            destination_name,
+            current_name,
+            completed_entries,
+            total_entries,
+            progress,
+        } => {
+            let percent = if progress.total_bytes == 0 {
+                0
+            } else {
+                progress
+                    .bytes_transferred
+                    .saturating_mul(100)
+                    .checked_div(progress.total_bytes)
+                    .unwrap_or(0)
+            };
+            format!(
+                "{} '{}' {} → {} ({}/{}, {percent}%)  [esc] cancel",
+                operation_verb(*kind),
+                current_name.to_string_lossy(),
+                source_name.to_string_lossy(),
+                destination_name.to_string_lossy(),
+                completed_entries + 1,
+                total_entries,
+            )
+        }
+        OperationStatus::Completed {
+            kind,
+            source_name,
+            destination_name,
+            skipped,
+        } => format!(
+            "{} completed: {} → {}{}",
+            operation_verb(*kind),
+            source_name.to_string_lossy(),
+            destination_name.to_string_lossy(),
+            if *skipped == 0 {
+                String::new()
+            } else {
+                format!(" ({skipped} skipped)")
+            }
+        ),
+        OperationStatus::Failed(failure) => format!(
+            "Failed '{}' → '{}': {}",
+            failure.source_location_name().to_string_lossy(),
+            failure.destination_location_name().to_string_lossy(),
+            failure.summary()
+        ),
+        OperationStatus::Cancelled => "File operation cancelled".to_owned(),
+    };
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(text).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("File operation")
+                .border_style(Style::default().fg(theme.active_border))
+                .style(Style::default().fg(theme.foreground).bg(theme.background)),
+        ),
+        area,
+    );
+}
+
+fn operation_verb(kind: FileOperationKind) -> &'static str {
+    match kind {
+        FileOperationKind::Copy => "Copy",
+        FileOperationKind::Move => "Move",
     }
 }
 
@@ -310,7 +411,9 @@ mod tests {
     use std::ffi::OsStr;
 
     use aardvark_core::{
-        application::{Command, Event, LocationSnapshot},
+        application::{
+            Command, Effect, Event, LocationSnapshot, OperationFailure, OperationFailureKind,
+        },
         location::{EntryKind, IdentityFactory},
     };
     use aardvark_terminal::state::{GridSize, TerminalState, TerminalStateEngine};
@@ -505,5 +608,61 @@ mod tests {
             .unwrap();
         assert!(line(&terminal, 0).contains("Shell"));
         assert!(!line(&terminal, 0).contains("LEFT"));
+    }
+
+    #[test]
+    fn file_operation_prompts_are_rendered_over_the_live_layout() {
+        let mut application = ApplicationState::new(
+            snapshot("LEFT", &[("same", EntryKind::File)]),
+            snapshot("RIGHT", &[("same", EntryKind::File)]),
+        );
+        application.handle_event(Event::Command(Command::ToggleSelection));
+        application.handle_event(Event::Command(Command::CopySelected));
+        let config = crate::config::Config::default();
+        let mut terminal = Terminal::new(TestBackend::new(70, 10)).unwrap();
+
+        terminal
+            .draw(|frame| render(frame, &application, &config.theme, &config.behavior))
+            .unwrap();
+
+        assert!(line(&terminal, 7).contains("File operation"));
+        assert!(line(&terminal, 8).contains("conflict"));
+        assert!(line(&terminal, 8).contains("[y] replace"));
+    }
+
+    #[test]
+    fn file_operation_failures_render_both_location_display_names() {
+        let left = snapshot("SOURCE DISPLAY", &[("broken", EntryKind::File)]);
+        let right = snapshot("DESTINATION DISPLAY", &[]);
+        let source = left.entries()[0].id().clone();
+        let destination = right.id().clone();
+        let mut application = ApplicationState::new(left, right);
+        application.handle_event(Event::Command(Command::ToggleSelection));
+        let effects = application.handle_event(Event::Command(Command::CopySelected));
+        let [Effect::RunOperation(request)] = effects.as_slice() else {
+            panic!("copy did not start");
+        };
+        application.handle_event(Event::OperationFailed {
+            token: request.token(),
+            failure: OperationFailure::new(
+                OperationFailureKind::Io,
+                "refresh failed",
+                source,
+                destination,
+                "SOURCE DISPLAY".into(),
+                "DESTINATION DISPLAY".into(),
+                "broken".into(),
+            ),
+        });
+        let config = crate::config::Config::default();
+        let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+
+        terminal
+            .draw(|frame| render(frame, &application, &config.theme, &config.behavior))
+            .unwrap();
+
+        assert!(line(&terminal, 8).contains("SOURCE DISPLAY"));
+        assert!(line(&terminal, 8).contains("DESTINATION DISPLAY"));
+        assert!(line(&terminal, 8).contains("refresh failed"));
     }
 }

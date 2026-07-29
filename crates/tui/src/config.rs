@@ -441,12 +441,12 @@ impl Default for RawTheme {
     }
 }
 
-const DEFAULT_BINDINGS: [(&str, &str); 19] = [
+const DEFAULT_BINDINGS: [(&str, &str); 23] = [
     ("tab", "panel.focus-other"),
     ("up", "panel.cursor-up"),
     ("down", "panel.cursor-down"),
     ("space", "panel.toggle-selection"),
-    ("esc", "panel.clear-selection"),
+    ("esc", "operation.cancel"),
     ("enter", "panel.navigate"),
     ("alt+left", "panel.history-back"),
     ("alt+right", "panel.history-forward"),
@@ -460,6 +460,10 @@ const DEFAULT_BINDINGS: [(&str, &str); 19] = [
     ("ctrl+shift+up", "shell.grow"),
     ("ctrl+shift+down", "shell.shrink"),
     ("alt+d", "shell.sync-to-panel"),
+    ("f5", "operation.copy"),
+    ("f6", "operation.move"),
+    ("y", "operation.confirm"),
+    ("s", "operation.skip-conflicts"),
     ("alt+q", "app.quit"),
 ];
 

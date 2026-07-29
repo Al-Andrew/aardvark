@@ -159,6 +159,11 @@ fn commands_have_stable_unique_names_and_can_be_looked_up() {
         "shell.grow",
         "shell.shrink",
         "shell.sync-to-panel",
+        "operation.copy",
+        "operation.move",
+        "operation.confirm",
+        "operation.skip-conflicts",
+        "operation.cancel",
     ];
 
     assert_eq!(CommandName::ALL.map(CommandName::as_str), expected);

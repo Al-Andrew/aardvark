@@ -9,6 +9,7 @@ use std::{
 };
 
 use crate::location::{Entry, EntryId, EntryKind, LocationId};
+use crate::operation::{ConflictPolicy, Progress};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PanelId {
@@ -89,6 +90,11 @@ command_names! {
     GrowShell => "shell.grow",
     ShrinkShell => "shell.shrink",
     SyncShellToPanel => "shell.sync-to-panel",
+    CopySelected => "operation.copy",
+    MoveSelected => "operation.move",
+    ConfirmOperation => "operation.confirm",
+    SkipConflicts => "operation.skip-conflicts",
+    CancelOperation => "operation.cancel",
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -124,6 +130,11 @@ pub enum Command {
     GrowShell,
     ShrinkShell,
     SyncShellToPanel,
+    CopySelected,
+    MoveSelected,
+    ConfirmOperation,
+    SkipConflicts,
+    CancelOperation,
 }
 
 impl Command {
@@ -149,6 +160,11 @@ impl Command {
             Self::GrowShell => CommandName::GrowShell,
             Self::ShrinkShell => CommandName::ShrinkShell,
             Self::SyncShellToPanel => CommandName::SyncShellToPanel,
+            Self::CopySelected => CommandName::CopySelected,
+            Self::MoveSelected => CommandName::MoveSelected,
+            Self::ConfirmOperation => CommandName::ConfirmOperation,
+            Self::SkipConflicts => CommandName::SkipConflicts,
+            Self::CancelOperation => CommandName::CancelOperation,
         }
     }
 
@@ -174,6 +190,11 @@ impl Command {
             CommandName::GrowShell => Ok(Self::GrowShell),
             CommandName::ShrinkShell => Ok(Self::ShrinkShell),
             CommandName::SyncShellToPanel => Ok(Self::SyncShellToPanel),
+            CommandName::CopySelected => Ok(Self::CopySelected),
+            CommandName::MoveSelected => Ok(Self::MoveSelected),
+            CommandName::ConfirmOperation => Ok(Self::ConfirmOperation),
+            CommandName::SkipConflicts => Ok(Self::SkipConflicts),
+            CommandName::CancelOperation => Ok(Self::CancelOperation),
         }
     }
 
@@ -336,6 +357,166 @@ pub enum Event {
         token: NavigationToken,
         result: NavigationResult,
     },
+    OperationProgress {
+        token: OperationToken,
+        entry: EntryId,
+        progress: Progress,
+    },
+    OperationCompleted {
+        token: OperationToken,
+        source: LocationSnapshot,
+        destination: LocationSnapshot,
+        skipped: usize,
+    },
+    OperationFailed {
+        token: OperationToken,
+        failure: OperationFailure,
+    },
+    OperationCancelled {
+        token: OperationToken,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct OperationToken(u64);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileOperationKind {
+    Copy,
+    Move,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OperationEntry {
+    id: EntryId,
+    name: OsString,
+}
+
+impl OperationEntry {
+    pub fn id(&self) -> &EntryId {
+        &self.id
+    }
+
+    pub fn name(&self) -> &OsStr {
+        &self.name
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileOperationRequest {
+    token: OperationToken,
+    kind: FileOperationKind,
+    source: LocationId,
+    source_name: OsString,
+    destination: LocationId,
+    destination_name: OsString,
+    entries: Vec<OperationEntry>,
+    conflict: ConflictPolicy,
+}
+
+impl FileOperationRequest {
+    pub fn token(&self) -> OperationToken {
+        self.token
+    }
+
+    pub fn kind(&self) -> FileOperationKind {
+        self.kind
+    }
+
+    pub fn source(&self) -> &LocationId {
+        &self.source
+    }
+
+    pub fn destination(&self) -> &LocationId {
+        &self.destination
+    }
+
+    pub fn source_name(&self) -> &OsStr {
+        &self.source_name
+    }
+
+    pub fn destination_name(&self) -> &OsStr {
+        &self.destination_name
+    }
+
+    pub fn entries(&self) -> &[OperationEntry] {
+        &self.entries
+    }
+
+    pub fn conflict(&self) -> ConflictPolicy {
+        self.conflict
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OperationFailureKind {
+    Conflict,
+    Cancelled,
+    Unsupported,
+    Verification,
+    Io,
+}
+
+#[derive(Clone, Debug)]
+pub struct OperationFailure {
+    kind: OperationFailureKind,
+    summary: String,
+    source: EntryId,
+    destination: LocationId,
+    source_location_name: OsString,
+    destination_location_name: OsString,
+    destination_entry_name: OsString,
+}
+
+impl OperationFailure {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        kind: OperationFailureKind,
+        summary: impl Into<String>,
+        source: EntryId,
+        destination: LocationId,
+        source_location_name: OsString,
+        destination_location_name: OsString,
+        destination_entry_name: OsString,
+    ) -> Self {
+        Self {
+            kind,
+            summary: summary.into(),
+            source,
+            destination,
+            source_location_name,
+            destination_location_name,
+            destination_entry_name,
+        }
+    }
+
+    pub fn kind(&self) -> OperationFailureKind {
+        self.kind
+    }
+
+    pub fn summary(&self) -> &str {
+        &self.summary
+    }
+
+    pub fn source(&self) -> &EntryId {
+        &self.source
+    }
+
+    pub fn destination(&self) -> &LocationId {
+        &self.destination
+    }
+
+    pub fn source_location_name(&self) -> &OsStr {
+        &self.source_location_name
+    }
+
+    pub fn destination_location_name(&self) -> &OsStr {
+        &self.destination_location_name
+    }
+
+    pub fn destination_entry_name(&self) -> &OsStr {
+        &self.destination_entry_name
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -384,12 +565,19 @@ pub enum Effect {
         panel: PanelId,
         location: LocationId,
     },
+    RunOperation(FileOperationRequest),
+    CancelOperation {
+        token: OperationToken,
+    },
 }
 
 impl Effect {
     pub fn navigation_request(&self) -> Option<&NavigationRequest> {
         match self {
-            Self::CancelNavigation { .. } | Self::SyncShellToPanel { .. } => None,
+            Self::CancelNavigation { .. }
+            | Self::SyncShellToPanel { .. }
+            | Self::RunOperation(_)
+            | Self::CancelOperation { .. } => None,
             Self::Navigate(request) => Some(request),
         }
     }
@@ -397,9 +585,50 @@ impl Effect {
     pub fn cancellation(&self) -> Option<(PanelId, NavigationToken)> {
         match self {
             Self::CancelNavigation { panel, token } => Some((*panel, *token)),
-            Self::Navigate(_) | Self::SyncShellToPanel { .. } => None,
+            Self::Navigate(_)
+            | Self::SyncShellToPanel { .. }
+            | Self::RunOperation(_)
+            | Self::CancelOperation { .. } => None,
         }
     }
+}
+
+#[derive(Clone, Debug)]
+pub enum OperationPrompt {
+    ConfirmMove { entries: usize },
+    ResolveConflicts { names: Vec<OsString> },
+}
+
+#[derive(Clone, Debug)]
+pub enum OperationStatus {
+    Prompt(OperationPrompt),
+    Running {
+        kind: FileOperationKind,
+        source_name: OsString,
+        destination_name: OsString,
+        current_name: OsString,
+        completed_entries: usize,
+        total_entries: usize,
+        progress: Progress,
+    },
+    Completed {
+        kind: FileOperationKind,
+        source_name: OsString,
+        destination_name: OsString,
+        skipped: usize,
+    },
+    Failed(OperationFailure),
+    Cancelled,
+}
+
+#[derive(Clone, Debug)]
+struct PendingOperation {
+    request: FileOperationRequest,
+    source_name: OsString,
+    destination_name: OsString,
+    confirmed: bool,
+    completed_entries: usize,
+    total_entries: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -662,6 +891,8 @@ pub struct ApplicationState {
     next_request_id: u64,
     focus: FocusTarget,
     shell: ShellPaneState,
+    operation: Option<OperationStatus>,
+    pending_operation: Option<PendingOperation>,
 }
 
 impl ApplicationState {
@@ -672,6 +903,8 @@ impl ApplicationState {
             next_request_id: 1,
             focus: FocusTarget::Panel,
             shell: ShellPaneState::default(),
+            operation: None,
+            pending_operation: None,
         }
     }
 
@@ -691,11 +924,47 @@ impl ApplicationState {
         &self.shell
     }
 
+    pub fn operation(&self) -> Option<&OperationStatus> {
+        self.operation.as_ref()
+    }
+
     pub fn handle_event(&mut self, event: Event) -> Vec<Effect> {
         match event {
             Event::Command(command) => self.handle_command(command),
             Event::NavigationCompleted { token, result } => {
                 self.complete_navigation(token, result);
+                Vec::new()
+            }
+            Event::OperationProgress {
+                token,
+                entry,
+                progress,
+            } => {
+                self.update_operation_progress(token, &entry, progress);
+                Vec::new()
+            }
+            Event::OperationCompleted {
+                token,
+                source,
+                destination,
+                skipped,
+            } => {
+                self.complete_operation(token, source, destination, skipped);
+                Vec::new()
+            }
+            Event::OperationFailed { token, failure } => {
+                self.fail_operation(token, failure);
+                Vec::new()
+            }
+            Event::OperationCancelled { token } => {
+                if self
+                    .pending_operation
+                    .as_ref()
+                    .is_some_and(|pending| pending.request.token == token)
+                {
+                    self.pending_operation = None;
+                    self.operation = Some(OperationStatus::Cancelled);
+                }
                 Vec::new()
             }
         }
@@ -786,6 +1055,294 @@ impl ApplicationState {
                     location: self.panel(panel).location.id().clone(),
                 }]
             }
+            Command::CopySelected => self.prepare_operation(FileOperationKind::Copy),
+            Command::MoveSelected => self.prepare_operation(FileOperationKind::Move),
+            Command::ConfirmOperation => self.confirm_operation(),
+            Command::SkipConflicts => self.resolve_conflicts(ConflictPolicy::Skip),
+            Command::CancelOperation => self.cancel_operation(),
+        }
+    }
+
+    fn prepare_operation(&mut self, kind: FileOperationKind) -> Vec<Effect> {
+        if self.pending_operation.is_some() {
+            return Vec::new();
+        }
+        let source_panel = self.active_panel;
+        let destination_panel = source_panel.other();
+        let source = self.panel(source_panel);
+        let entries: Vec<_> = source
+            .selected_entries()
+            .into_iter()
+            .map(|entry| OperationEntry {
+                id: entry.id().clone(),
+                name: entry.name().to_owned(),
+            })
+            .collect();
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        let source_location = source.location.id.clone();
+        let source_name = source.location.display_name.clone();
+        let destination = self.panel(destination_panel);
+        let destination_location = destination.location.id.clone();
+        let destination_name = destination.location.display_name.clone();
+        if source_location == destination_location {
+            let entry = &entries[0];
+            self.operation = Some(OperationStatus::Failed(OperationFailure::new(
+                OperationFailureKind::Conflict,
+                "source and destination panels show the same location",
+                entry.id.clone(),
+                destination_location,
+                source_name,
+                destination_name,
+                entry.name.clone(),
+            )));
+            return Vec::new();
+        }
+        let token = OperationToken(self.next_request_id);
+        self.next_request_id += 1;
+        let request = FileOperationRequest {
+            token,
+            kind,
+            source: source_location,
+            source_name: source_name.clone(),
+            destination: destination_location,
+            destination_name: destination_name.clone(),
+            entries,
+            conflict: ConflictPolicy::Fail,
+        };
+        let total_entries = request.entries.len();
+        let pending = PendingOperation {
+            request,
+            source_name,
+            destination_name,
+            confirmed: kind == FileOperationKind::Copy,
+            completed_entries: 0,
+            total_entries,
+        };
+        self.pending_operation = Some(pending);
+        if kind == FileOperationKind::Move {
+            let entries = self
+                .pending_operation
+                .as_ref()
+                .expect("operation was just installed")
+                .request
+                .entries
+                .len();
+            self.operation = Some(OperationStatus::Prompt(OperationPrompt::ConfirmMove {
+                entries,
+            }));
+            Vec::new()
+        } else {
+            self.prompt_conflicts_or_start()
+        }
+    }
+
+    fn confirm_operation(&mut self) -> Vec<Effect> {
+        let Some(pending) = self.pending_operation.as_mut() else {
+            return Vec::new();
+        };
+        match self.operation {
+            Some(OperationStatus::Prompt(OperationPrompt::ConfirmMove { .. })) => {
+                pending.confirmed = true;
+                self.prompt_conflicts_or_start()
+            }
+            Some(OperationStatus::Prompt(OperationPrompt::ResolveConflicts { .. })) => {
+                self.resolve_conflicts(ConflictPolicy::Replace)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn prompt_conflicts_or_start(&mut self) -> Vec<Effect> {
+        let Some(pending) = self.pending_operation.as_ref() else {
+            return Vec::new();
+        };
+        if !pending.confirmed {
+            return Vec::new();
+        }
+        let destination_entries = &self
+            .panels
+            .iter()
+            .find(|panel| panel.location.id == pending.request.destination)
+            .expect("operation destination is a panel")
+            .location
+            .entries;
+        let names: Vec<_> = pending
+            .request
+            .entries
+            .iter()
+            .filter(|source| {
+                destination_entries
+                    .iter()
+                    .any(|destination| destination.name() == source.name())
+            })
+            .map(|entry| entry.name.clone())
+            .collect();
+        if names.is_empty() {
+            self.start_pending_operation()
+        } else {
+            self.operation = Some(OperationStatus::Prompt(OperationPrompt::ResolveConflicts {
+                names,
+            }));
+            Vec::new()
+        }
+    }
+
+    fn resolve_conflicts(&mut self, policy: ConflictPolicy) -> Vec<Effect> {
+        let Some(pending) = self.pending_operation.as_mut() else {
+            return Vec::new();
+        };
+        if !matches!(
+            self.operation,
+            Some(OperationStatus::Prompt(
+                OperationPrompt::ResolveConflicts { .. }
+            ))
+        ) {
+            return Vec::new();
+        }
+        pending.request.conflict = policy;
+        self.start_pending_operation()
+    }
+
+    fn start_pending_operation(&mut self) -> Vec<Effect> {
+        let Some(pending) = self.pending_operation.as_ref() else {
+            return Vec::new();
+        };
+        let request = pending.request.clone();
+        let current_name = request
+            .entries
+            .first()
+            .map(|entry| entry.name.clone())
+            .unwrap_or_default();
+        self.operation = Some(OperationStatus::Running {
+            kind: request.kind,
+            source_name: pending.source_name.clone(),
+            destination_name: pending.destination_name.clone(),
+            current_name,
+            completed_entries: pending.completed_entries,
+            total_entries: pending.total_entries,
+            progress: Progress {
+                bytes_transferred: 0,
+                total_bytes: 0,
+            },
+        });
+        vec![Effect::RunOperation(request)]
+    }
+
+    fn cancel_operation(&mut self) -> Vec<Effect> {
+        let Some(pending) = self.pending_operation.take() else {
+            self.active_panel_mut().selected.clear();
+            return Vec::new();
+        };
+        let running = matches!(self.operation, Some(OperationStatus::Running { .. }));
+        self.operation = Some(OperationStatus::Cancelled);
+        running
+            .then_some(Effect::CancelOperation {
+                token: pending.request.token,
+            })
+            .into_iter()
+            .collect()
+    }
+
+    fn update_operation_progress(
+        &mut self,
+        token: OperationToken,
+        entry: &EntryId,
+        progress: Progress,
+    ) {
+        let Some(pending) = self
+            .pending_operation
+            .as_ref()
+            .filter(|pending| pending.request.token == token)
+        else {
+            return;
+        };
+        let Some(index) = pending
+            .request
+            .entries
+            .iter()
+            .position(|candidate| &candidate.id == entry)
+        else {
+            return;
+        };
+        if let Some(OperationStatus::Running {
+            current_name,
+            completed_entries,
+            progress: shown_progress,
+            ..
+        }) = self.operation.as_mut()
+        {
+            *current_name = pending.request.entries[index].name.clone();
+            *completed_entries = pending.completed_entries + index;
+            *shown_progress = progress;
+        }
+    }
+
+    fn complete_operation(
+        &mut self,
+        token: OperationToken,
+        source: LocationSnapshot,
+        destination: LocationSnapshot,
+        skipped: usize,
+    ) {
+        let Some(pending) = self
+            .pending_operation
+            .take()
+            .filter(|pending| pending.request.token == token)
+        else {
+            return;
+        };
+        self.replace_snapshot(source);
+        self.replace_snapshot(destination);
+        self.operation = Some(OperationStatus::Completed {
+            kind: pending.request.kind,
+            source_name: pending.source_name,
+            destination_name: pending.destination_name,
+            skipped,
+        });
+    }
+
+    fn fail_operation(&mut self, token: OperationToken, failure: OperationFailure) {
+        if failure.kind == OperationFailureKind::Conflict
+            && let Some(pending) = self.pending_operation.as_mut().filter(|pending| {
+                pending.request.token == token && pending.request.conflict == ConflictPolicy::Fail
+            })
+            && let Some(conflict_index) = pending
+                .request
+                .entries
+                .iter()
+                .position(|entry| entry.id == failure.source)
+        {
+            pending.completed_entries += conflict_index;
+            pending.request.entries.drain(..conflict_index);
+            self.operation = Some(OperationStatus::Prompt(OperationPrompt::ResolveConflicts {
+                names: vec![failure.destination_entry_name.clone()],
+            }));
+            return;
+        }
+        if self
+            .pending_operation
+            .as_ref()
+            .is_some_and(|pending| pending.request.token == token)
+        {
+            self.pending_operation = None;
+            self.operation = Some(OperationStatus::Failed(failure));
+        }
+    }
+
+    fn replace_snapshot(&mut self, snapshot: LocationSnapshot) {
+        if let Some(panel) = self
+            .panels
+            .iter_mut()
+            .find(|panel| panel.location.id == snapshot.id)
+        {
+            let cursor = panel.cursor_entry().map(|entry| entry.id().clone());
+            panel.location = snapshot;
+            panel
+                .selected
+                .retain(|entry| panel.location.entries.iter().any(|item| item.id() == entry));
+            panel.rebuild_visible(cursor.as_ref());
         }
     }
 

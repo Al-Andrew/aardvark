@@ -6,12 +6,13 @@ use std::{
 };
 
 use aardvark::{
-    execute_local_navigation, load_local_snapshot,
+    execute_local_file_operation, execute_local_navigation, load_local_snapshot,
     shell::{DisabledClipboard, ShellComposition},
 };
 use aardvark_core::{
-    application::{ApplicationState, Effect, Event, NavigationToken},
+    application::{ApplicationState, Effect, Event, NavigationToken, OperationToken},
     location::local::LocalLocation,
+    operation::CancellationToken,
 };
 use aardvark_terminal::{
     PtyTerminalSession, ShellConfig, ShutdownStatus, TerminalSession, TerminalSize,
@@ -91,6 +92,7 @@ async fn run_interactive() -> AppResult<()> {
     let mut shell_size = (columns, rows);
     let (completion_sender, mut completion_receiver) = mpsc::unbounded_channel();
     let mut navigation_tasks = HashMap::new();
+    let mut operation_tasks = HashMap::new();
     let mut frame_tick = time::interval(Duration::from_millis(33));
     frame_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
@@ -129,6 +131,7 @@ async fn run_interactive() -> AppResult<()> {
                 InputDispatch::Ignored => {}
                 InputDispatch::Quit => {
                     abort_all(&mut navigation_tasks);
+                    cancel_all_operations(&mut operation_tasks);
                     if shell
                         .session_mut()
                         .shutdown_timeout(Duration::from_millis(500))?
@@ -145,6 +148,7 @@ async fn run_interactive() -> AppResult<()> {
                         effects,
                         &completion_sender,
                         &mut navigation_tasks,
+                        &mut operation_tasks,
                         &mut shell,
                         &shell_config,
                         shell_size,
@@ -156,6 +160,7 @@ async fn run_interactive() -> AppResult<()> {
                         effects,
                         &completion_sender,
                         &mut navigation_tasks,
+                        &mut operation_tasks,
                         &mut shell,
                         &shell_config,
                         shell_size,
@@ -172,10 +177,17 @@ async fn run_interactive() -> AppResult<()> {
                 let Some(completion) = completion else {
                     return Err("local navigation completion channel closed".into());
                 };
-                let Event::NavigationCompleted { token, .. } = &completion else {
-                    unreachable!("effect executor only sends navigation completions");
-                };
-                navigation_tasks.remove(token);
+                match &completion {
+                    Event::NavigationCompleted { token, .. } => {
+                        navigation_tasks.remove(token);
+                    }
+                    Event::OperationCompleted { token, .. }
+                    | Event::OperationFailed { token, .. }
+                    | Event::OperationCancelled { token } => {
+                        operation_tasks.remove(token);
+                    }
+                    Event::OperationProgress { .. } | Event::Command(_) => {}
+                }
                 application.handle_event(completion);
             }
             _ = frame_tick.tick() => {}
@@ -187,6 +199,7 @@ fn start_effects(
     effects: Vec<Effect>,
     completion_sender: &mpsc::UnboundedSender<Event>,
     navigation_tasks: &mut HashMap<NavigationToken, JoinHandle<()>>,
+    operation_tasks: &mut HashMap<OperationToken, (CancellationToken, JoinHandle<()>)>,
     shell: &mut ShellComposition<PtyTerminalSession, TerminalStateEngine, DisabledClipboard>,
     shell_config: &ShellConfig,
     shell_size: (u16, u16),
@@ -238,6 +251,26 @@ fn start_effects(
                     )),
                 }
             }
+            Effect::RunOperation(request) => {
+                let token = request.token();
+                let cancellation = CancellationToken::default();
+                let task_cancellation = cancellation.clone();
+                let sender = completion_sender.clone();
+                let task = tokio::spawn(async move {
+                    execute_local_file_operation(request, task_cancellation, sender).await;
+                });
+                if let Some((previous_cancellation, previous)) =
+                    operation_tasks.insert(token, (cancellation, task))
+                {
+                    previous_cancellation.cancel();
+                    previous.abort();
+                }
+            }
+            Effect::CancelOperation { token } => {
+                if let Some((cancellation, _)) = operation_tasks.get(&token) {
+                    cancellation.cancel();
+                }
+            }
         }
     }
     Ok(())
@@ -262,6 +295,13 @@ fn resize_shell(
 
 fn abort_all(tasks: &mut HashMap<NavigationToken, JoinHandle<()>>) {
     for (_, task) in tasks.drain() {
+        task.abort();
+    }
+}
+
+fn cancel_all_operations(tasks: &mut HashMap<OperationToken, (CancellationToken, JoinHandle<()>)>) {
+    for (_, (cancellation, task)) in tasks.drain() {
+        cancellation.cancel();
         task.abort();
     }
 }

@@ -1,0 +1,511 @@
+use std::{
+    collections::HashMap,
+    ffi::{OsStr, OsString},
+    fmt, io,
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll},
+};
+
+use aardvark::execute_file_operation;
+use aardvark_core::{
+    application::{ApplicationState, Command, Effect, Event, LocationSnapshot, OperationStatus},
+    location::{
+        Capabilities, Entry, EntryId, EntryKind, EntryMetadata, EntryReader, ExistingEntryPolicy,
+        IdentityFactory, LocationId, LocationSession, Mutation, PendingWrite, SessionFuture,
+    },
+    operation::CancellationToken,
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::mpsc,
+};
+
+#[derive(Clone, Debug)]
+struct FakeError(&'static str);
+
+impl fmt::Display for FakeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for FakeError {}
+
+#[derive(Default)]
+struct MemoryState {
+    files: HashMap<EntryId, (Entry, Vec<u8>)>,
+    staged: Vec<u8>,
+}
+
+struct MemoryLocation {
+    factory: IdentityFactory,
+    identity: LocationId,
+    display_name: OsString,
+    state: Arc<Mutex<MemoryState>>,
+    cancel_during_read: Option<CancellationToken>,
+    fail_listing: Arc<AtomicBool>,
+}
+
+impl MemoryLocation {
+    fn new(provider: &str, display_name: &str) -> Self {
+        let factory = IdentityFactory::new(provider).unwrap();
+        let identity = factory.location_from_bytes(b"root");
+        Self {
+            factory,
+            identity,
+            display_name: display_name.into(),
+            state: Arc::new(Mutex::new(MemoryState::default())),
+            cancel_during_read: None,
+            fail_listing: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn with_file(self, name: &str, contents: &[u8]) -> Self {
+        self.insert_file(name, contents);
+        self
+    }
+
+    fn insert_file(&self, name: &str, contents: &[u8]) {
+        let entry = self
+            .factory
+            .entry_from_bytes(
+                &self.identity,
+                name.as_bytes(),
+                name.into(),
+                EntryKind::File,
+            )
+            .unwrap();
+        self.state
+            .lock()
+            .unwrap()
+            .files
+            .insert(entry.id().clone(), (entry, contents.to_vec()));
+    }
+
+    fn cancel_during_read(mut self, token: CancellationToken) -> Self {
+        self.cancel_during_read = Some(token);
+        self
+    }
+
+    async fn snapshot(&self) -> LocationSnapshot {
+        LocationSnapshot::new(
+            self.identity.clone(),
+            self.display_name.clone(),
+            self.list().await.unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .files
+            .values()
+            .any(|(entry, _)| entry.name() == name)
+    }
+
+    fn staged_is_empty(&self) -> bool {
+        self.state.lock().unwrap().staged.is_empty()
+    }
+
+    fn fail_future_listings(&self) {
+        self.fail_listing.store(true, Ordering::Relaxed);
+    }
+}
+
+impl LocationSession for MemoryLocation {
+    type Error = FakeError;
+
+    fn identity(&self) -> &LocationId {
+        &self.identity
+    }
+
+    fn display_name(&self) -> &OsStr {
+        &self.display_name
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::none()
+            .with(Mutation::WriteFile)
+            .with(Mutation::Delete)
+    }
+
+    fn list(&self) -> SessionFuture<'_, Vec<Entry>, Self::Error> {
+        Box::pin(async move {
+            if self.fail_listing.load(Ordering::Relaxed) {
+                return Err(FakeError("injected listing failure"));
+            }
+            let mut entries: Vec<_> = self
+                .state
+                .lock()
+                .unwrap()
+                .files
+                .values()
+                .map(|(entry, _)| entry.clone())
+                .collect();
+            entries.sort_by(|left, right| left.name().cmp(right.name()));
+            Ok(entries)
+        })
+    }
+
+    fn inspect<'a>(&'a self, entry: &'a EntryId) -> SessionFuture<'a, EntryMetadata, Self::Error> {
+        Box::pin(async move {
+            self.state
+                .lock()
+                .unwrap()
+                .files
+                .get(entry)
+                .map(|(_, contents)| EntryMetadata::new(EntryKind::File, contents.len() as u64))
+                .ok_or(FakeError("missing entry"))
+        })
+    }
+
+    fn open_read<'a>(&'a self, entry: &'a EntryId) -> SessionFuture<'a, EntryReader, Self::Error> {
+        Box::pin(async move {
+            let contents = self
+                .state
+                .lock()
+                .unwrap()
+                .files
+                .get(entry)
+                .map(|(_, contents)| contents.clone())
+                .ok_or(FakeError("missing entry"))?;
+            Ok(Box::pin(MemoryReader {
+                contents,
+                offset: 0,
+                cancellation: self.cancel_during_read.clone(),
+                cancelled: false,
+            }) as EntryReader)
+        })
+    }
+
+    fn begin_write<'a>(
+        &'a self,
+        name: &'a OsStr,
+    ) -> SessionFuture<'a, Box<dyn PendingWrite<Error = Self::Error>>, Self::Error> {
+        Box::pin(async move {
+            self.state.lock().unwrap().staged.clear();
+            Ok(Box::new(MemoryPendingWrite {
+                writer: MemoryWriter {
+                    state: self.state.clone(),
+                },
+                state: self.state.clone(),
+                factory: self.factory.clone(),
+                identity: self.identity.clone(),
+                name: name.to_owned(),
+            }) as Box<dyn PendingWrite<Error = FakeError>>)
+        })
+    }
+
+    fn create_directory<'a>(&'a self, _name: &'a OsStr) -> SessionFuture<'a, Entry, Self::Error> {
+        Box::pin(async { Err(FakeError("unsupported")) })
+    }
+
+    fn rename<'a>(
+        &'a self,
+        _entry: &'a EntryId,
+        _new_name: &'a OsStr,
+        _existing: ExistingEntryPolicy,
+    ) -> SessionFuture<'a, Entry, Self::Error> {
+        Box::pin(async { Err(FakeError("unsupported")) })
+    }
+
+    fn delete<'a>(&'a self, entry: &'a EntryId) -> SessionFuture<'a, (), Self::Error> {
+        Box::pin(async move {
+            self.state
+                .lock()
+                .unwrap()
+                .files
+                .remove(entry)
+                .map(|_| ())
+                .ok_or(FakeError("missing entry"))
+        })
+    }
+}
+
+struct MemoryReader {
+    contents: Vec<u8>,
+    offset: usize,
+    cancellation: Option<CancellationToken>,
+    cancelled: bool,
+}
+
+impl AsyncRead for MemoryReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _context: &mut Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let remaining = &self.contents[self.offset..];
+        if remaining.is_empty() {
+            return Poll::Ready(Ok(()));
+        }
+        let count = remaining.len().min(buffer.remaining()).min(4);
+        buffer.put_slice(&remaining[..count]);
+        self.offset += count;
+        if !self.cancelled {
+            if let Some(cancellation) = &self.cancellation {
+                cancellation.cancel();
+            }
+            self.cancelled = true;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+struct MemoryWriter {
+    state: Arc<Mutex<MemoryState>>,
+}
+
+impl AsyncWrite for MemoryWriter {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _context: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.state.lock().unwrap().staged.extend_from_slice(buffer);
+        Poll::Ready(Ok(buffer.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+struct MemoryPendingWrite {
+    writer: MemoryWriter,
+    state: Arc<Mutex<MemoryState>>,
+    factory: IdentityFactory,
+    identity: LocationId,
+    name: OsString,
+}
+
+impl PendingWrite for MemoryPendingWrite {
+    type Error = FakeError;
+
+    fn writer(&mut self) -> Pin<&mut (dyn AsyncWrite + Send)> {
+        let pinned: Pin<&mut MemoryWriter> = Pin::new(&mut self.writer);
+        pinned
+    }
+
+    fn commit(
+        self: Box<Self>,
+        existing: ExistingEntryPolicy,
+    ) -> SessionFuture<'static, Entry, Self::Error> {
+        Box::pin(async move {
+            let key = self.name.to_string_lossy().as_bytes().to_vec();
+            let entry = self
+                .factory
+                .entry_from_bytes(&self.identity, key, self.name, EntryKind::File)
+                .map_err(|_| FakeError("invalid identity"))?;
+            let mut state = self.state.lock().unwrap();
+            if existing == ExistingEntryPolicy::Fail
+                && state
+                    .files
+                    .values()
+                    .any(|(candidate, _)| candidate.name() == entry.name())
+            {
+                return Err(FakeError("destination exists"));
+            }
+            let contents = std::mem::take(&mut state.staged);
+            state
+                .files
+                .insert(entry.id().clone(), (entry.clone(), contents));
+            Ok(entry)
+        })
+    }
+
+    fn abort(self: Box<Self>) -> SessionFuture<'static, (), Self::Error> {
+        Box::pin(async move {
+            self.state.lock().unwrap().staged.clear();
+            Ok(())
+        })
+    }
+}
+
+fn select_first(
+    application: &mut ApplicationState,
+    command: Command,
+) -> aardvark_core::application::FileOperationRequest {
+    application.handle_event(Event::Command(Command::ToggleSelection));
+    let effects = application.handle_event(Event::Command(command));
+    let [Effect::RunOperation(request)] = effects.as_slice() else {
+        panic!("operation did not start");
+    };
+    request.clone()
+}
+
+#[tokio::test]
+async fn fake_cross_provider_move_executes_through_the_provider_neutral_seam() {
+    let source = MemoryLocation::new("fake-source-provider", "Source cloud")
+        .with_file("cross.txt", b"cross provider");
+    let destination = MemoryLocation::new("fake-destination-provider", "Destination cloud");
+    let mut application =
+        ApplicationState::new(source.snapshot().await, destination.snapshot().await);
+    application.handle_event(Event::Command(Command::ToggleSelection));
+    application.handle_event(Event::Command(Command::MoveSelected));
+    let effects = application.handle_event(Event::Command(Command::ConfirmOperation));
+    let [Effect::RunOperation(request)] = effects.as_slice() else {
+        panic!("move did not start");
+    };
+    let (sender, mut receiver) = mpsc::unbounded_channel();
+
+    execute_file_operation(
+        request,
+        &source,
+        &destination,
+        &CancellationToken::default(),
+        &sender,
+    )
+    .await;
+    while let Ok(event) = receiver.try_recv() {
+        application.handle_event(event);
+    }
+
+    assert!(!source.contains("cross.txt"));
+    assert!(destination.contains("cross.txt"));
+    assert!(matches!(
+        application.operation(),
+        Some(OperationStatus::Completed { .. })
+    ));
+}
+
+#[tokio::test]
+async fn multi_entry_move_resumes_after_a_runtime_conflict_without_replaying_completed_entries() {
+    let source = MemoryLocation::new("fake-resume-source", "Move source")
+        .with_file("alpha.txt", b"already moved")
+        .with_file("bravo.txt", b"replace me");
+    let destination = MemoryLocation::new("fake-resume-destination", "Move destination");
+    let mut application =
+        ApplicationState::new(source.snapshot().await, destination.snapshot().await);
+    application.handle_event(Event::Command(Command::ToggleSelection));
+    application.handle_event(Event::Command(Command::CursorDown));
+    application.handle_event(Event::Command(Command::ToggleSelection));
+    application.handle_event(Event::Command(Command::MoveSelected));
+    let effects = application.handle_event(Event::Command(Command::ConfirmOperation));
+    let [Effect::RunOperation(initial)] = effects.as_slice() else {
+        panic!("move did not start");
+    };
+    destination.insert_file("bravo.txt", b"runtime conflict");
+    let (sender, mut receiver) = mpsc::unbounded_channel();
+
+    execute_file_operation(
+        initial,
+        &source,
+        &destination,
+        &CancellationToken::default(),
+        &sender,
+    )
+    .await;
+    while let Ok(event) = receiver.try_recv() {
+        application.handle_event(event);
+    }
+    assert!(!source.contains("alpha.txt"));
+    assert!(source.contains("bravo.txt"));
+
+    let effects = application.handle_event(Event::Command(Command::ConfirmOperation));
+    let [Effect::RunOperation(resumed)] = effects.as_slice() else {
+        panic!("conflict resolution did not resume");
+    };
+    assert_eq!(resumed.entries().len(), 1);
+    assert_eq!(resumed.entries()[0].name(), OsStr::new("bravo.txt"));
+    execute_file_operation(
+        resumed,
+        &source,
+        &destination,
+        &CancellationToken::default(),
+        &sender,
+    )
+    .await;
+    while let Ok(event) = receiver.try_recv() {
+        application.handle_event(event);
+    }
+
+    assert!(!source.contains("alpha.txt"));
+    assert!(!source.contains("bravo.txt"));
+    assert!(destination.contains("alpha.txt"));
+    assert!(destination.contains("bravo.txt"));
+    assert!(matches!(
+        application.operation(),
+        Some(OperationStatus::Completed { .. })
+    ));
+}
+
+#[tokio::test]
+async fn cancellation_cleans_staged_output_and_application_input_remains_responsive() {
+    let cancellation = CancellationToken::default();
+    let source = MemoryLocation::new("fake-cancel-source", "Slow source")
+        .with_file("large.txt", b"more than one read")
+        .with_file("other.txt", b"still browsable")
+        .cancel_during_read(cancellation.clone());
+    let destination = MemoryLocation::new("fake-cancel-destination", "Cancel destination");
+    let mut application =
+        ApplicationState::new(source.snapshot().await, destination.snapshot().await);
+    let request = select_first(&mut application, Command::CopySelected);
+    let (sender, mut receiver) = mpsc::unbounded_channel();
+
+    execute_file_operation(&request, &source, &destination, &cancellation, &sender).await;
+    application.handle_event(Event::Command(Command::CursorDown));
+    while let Ok(event) = receiver.try_recv() {
+        application.handle_event(event);
+    }
+
+    assert!(!destination.contains("large.txt"));
+    assert!(destination.staged_is_empty());
+    assert_eq!(
+        application
+            .panel(aardvark_core::application::PanelId::Left)
+            .cursor_index(),
+        Some(1)
+    );
+    assert!(matches!(
+        application.operation(),
+        Some(OperationStatus::Cancelled)
+    ));
+}
+
+#[tokio::test]
+async fn refresh_failures_retain_both_provider_display_names() {
+    let source = MemoryLocation::new("fake-refresh-source", "Readable source")
+        .with_file("file.txt", b"data");
+    let destination = MemoryLocation::new("fake-refresh-destination", "Writable destination");
+    let mut application =
+        ApplicationState::new(source.snapshot().await, destination.snapshot().await);
+    let request = select_first(&mut application, Command::CopySelected);
+    source.fail_future_listings();
+    let (sender, mut receiver) = mpsc::unbounded_channel();
+
+    execute_file_operation(
+        &request,
+        &source,
+        &destination,
+        &CancellationToken::default(),
+        &sender,
+    )
+    .await;
+    while let Ok(event) = receiver.try_recv() {
+        application.handle_event(event);
+    }
+
+    let Some(OperationStatus::Failed(failure)) = application.operation() else {
+        panic!("refresh failure was not retained");
+    };
+    assert_eq!(
+        failure.source_location_name(),
+        OsStr::new("Readable source")
+    );
+    assert_eq!(
+        failure.destination_location_name(),
+        OsStr::new("Writable destination")
+    );
+    assert!(failure.summary().contains("source panel failed to refresh"));
+}
