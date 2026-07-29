@@ -1064,21 +1064,60 @@ impl ApplicationState {
     }
 
     fn prepare_operation(&mut self, kind: FileOperationKind) -> Vec<Effect> {
+        let source_panel = self.active_panel;
+        let entries: Vec<_> = self
+            .panel(source_panel)
+            .selected_entries()
+            .into_iter()
+            .map(|entry| entry.id().clone())
+            .collect();
+        self.prepare_operation_entries(kind, source_panel, &entries)
+    }
+
+    /// Requests a file operation for host-resolved entry identities.
+    ///
+    /// This is the scripting/plugin seam. Every identity is checked against the
+    /// current source panel before application state changes, so stale or
+    /// manufactured handles cannot cross into the operation engine.
+    pub fn request_file_operation(
+        &mut self,
+        kind: FileOperationKind,
+        source_panel: PanelId,
+        entry_ids: &[EntryId],
+    ) -> Vec<Effect> {
+        self.prepare_operation_entries(kind, source_panel, entry_ids)
+    }
+
+    fn prepare_operation_entries(
+        &mut self,
+        kind: FileOperationKind,
+        source_panel: PanelId,
+        entry_ids: &[EntryId],
+    ) -> Vec<Effect> {
         if self.pending_operation.is_some() {
             return Vec::new();
         }
-        let source_panel = self.active_panel;
         let destination_panel = source_panel.other();
         let source = self.panel(source_panel);
-        let entries: Vec<_> = source
-            .selected_entries()
-            .into_iter()
+        let requested: HashSet<_> = entry_ids.iter().collect();
+        if requested.len() != entry_ids.len() {
+            return Vec::new();
+        }
+        let entries: Vec<_> = entry_ids
+            .iter()
+            .filter_map(|id| {
+                source
+                    .location
+                    .entries
+                    .iter()
+                    .find(|entry| entry.id() == id)
+            })
             .map(|entry| OperationEntry {
                 id: entry.id().clone(),
                 name: entry.name().to_owned(),
             })
             .collect();
-        if entries.is_empty() {
+        if entries.is_empty() || entries.len() != entry_ids.len() {
             return Vec::new();
         }
         let source_location = source.location.id.clone();

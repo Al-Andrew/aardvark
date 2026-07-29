@@ -7,6 +7,7 @@ use std::{
 
 use aardvark::{
     execute_local_file_operation, execute_local_navigation, load_local_snapshot,
+    scripting::{ScriptEffect, ScriptHost},
     shell::{DisabledClipboard, ShellComposition},
 };
 use aardvark_core::{
@@ -14,6 +15,7 @@ use aardvark_core::{
     location::local::LocalLocation,
     operation::CancellationToken,
 };
+use aardvark_scripting::{Limits as ScriptLimits, PromptResponse, RuntimeEvent as ScriptEvent};
 use aardvark_terminal::{
     PtyTerminalSession, ShellConfig, ShutdownStatus, TerminalSession, TerminalSize,
     state::{GridSize, TerminalState, TerminalStateEngine},
@@ -78,6 +80,10 @@ async fn run_interactive() -> AppResult<()> {
     let current_directory = std::env::current_dir()?;
     let initial = load_local_snapshot(&current_directory).await?;
     let mut application = ApplicationState::new(initial.clone(), initial);
+    let mut scripts = ScriptHost::new(ScriptLimits::default());
+    for path in &config.scripts {
+        scripts.load_configured(path);
+    }
     let (_terminal_guard, mut terminal) = enter_terminal()?;
     let area = terminal.size()?;
     let (columns, rows) = render::shell_grid_size(area.into(), &application).unwrap_or((80, 24));
@@ -98,6 +104,16 @@ async fn run_interactive() -> AppResult<()> {
 
     loop {
         shell.tick()?;
+        run_script_tick(
+            &mut scripts,
+            &mut application,
+            &completion_sender,
+            &mut navigation_tasks,
+            &mut operation_tasks,
+            &mut shell,
+            &shell_config,
+            shell_size,
+        )?;
         resize_shell(&terminal, &application, &mut shell, &mut shell_size)?;
         let shell_snapshot = shell.snapshot();
         terminal.draw(|frame| {
@@ -124,12 +140,35 @@ async fn run_interactive() -> AppResult<()> {
                     height,
                 })
             });
+            let input_event = event::read()?;
+            if let crossterm::event::Event::Key(key) = &input_event {
+                if key.code == crossterm::event::KeyCode::Esc {
+                    scripts.cancel_all();
+                }
+                if let Some(prompt) = scripts.next_prompt() {
+                    let response = match key.code {
+                        crossterm::event::KeyCode::Char('y' | 'Y') => {
+                            Some(PromptResponse::Confirmed(true))
+                        }
+                        crossterm::event::KeyCode::Char('n' | 'N') => {
+                            Some(PromptResponse::Confirmed(false))
+                        }
+                        crossterm::event::KeyCode::Esc => Some(PromptResponse::Cancelled),
+                        _ => None,
+                    };
+                    if let Some(response) = response {
+                        scripts.respond_prompt(prompt, response);
+                        continue;
+                    }
+                }
+            }
             match config
                 .keymap
-                .route(&mut application, event::read()?, &shell_snapshot, viewport)
+                .route(&mut application, input_event, &shell_snapshot, viewport)
             {
                 InputDispatch::Ignored => {}
                 InputDispatch::Quit => {
+                    scripts.cancel_all();
                     abort_all(&mut navigation_tasks);
                     cancel_all_operations(&mut operation_tasks);
                     if shell
@@ -144,6 +183,12 @@ async fn run_interactive() -> AppResult<()> {
                     return Ok(());
                 }
                 InputDispatch::Effects(effects) => {
+                    if effects
+                        .iter()
+                        .any(|effect| matches!(effect, Effect::CancelOperation { .. }))
+                    {
+                        scripts.cancel_all();
+                    }
                     start_effects(
                         effects,
                         &completion_sender,
@@ -155,6 +200,12 @@ async fn run_interactive() -> AppResult<()> {
                     )?;
                 }
                 InputDispatch::EffectsAndShellInput(effects, bytes) => {
+                    if effects
+                        .iter()
+                        .any(|effect| matches!(effect, Effect::CancelOperation { .. }))
+                    {
+                        scripts.cancel_all();
+                    }
                     shell.queue_input(&bytes);
                     start_effects(
                         effects,
@@ -168,6 +219,11 @@ async fn run_interactive() -> AppResult<()> {
                 }
                 InputDispatch::ShellInput(bytes) => {
                     shell.queue_input(&bytes);
+                }
+                InputDispatch::ScriptCommand(command) => {
+                    if let Err(error) = scripts.invoke(&command, &application) {
+                        shell.set_status(format!("Could not invoke {command}: {error}"));
+                    }
                 }
             }
         }
@@ -188,11 +244,85 @@ async fn run_interactive() -> AppResult<()> {
                     }
                     Event::OperationProgress { .. } | Event::Command(_) => {}
                 }
+                let script_event = match &completion {
+                    Event::NavigationCompleted { .. } => {
+                        Some(ScriptEvent::Named("panel.changed".to_owned()))
+                    }
+                    Event::OperationProgress { progress, .. } => {
+                        Some(ScriptEvent::OperationProgress {
+                            completed: progress.bytes_transferred,
+                            total: progress.total_bytes,
+                        })
+                    }
+                    Event::OperationCompleted { .. } => Some(ScriptEvent::OperationCompleted),
+                    Event::OperationFailed { failure, .. } => {
+                        Some(ScriptEvent::OperationFailed(failure.summary().to_owned()))
+                    }
+                    Event::OperationCancelled { .. } => {
+                        Some(ScriptEvent::Named("operation.cancelled".to_owned()))
+                    }
+                    Event::Command(_) => None,
+                };
                 application.handle_event(completion);
+                if let Some(event) = script_event {
+                    scripts.emit(event, &application);
+                }
             }
             _ = frame_tick.tick() => {}
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_script_tick(
+    scripts: &mut ScriptHost,
+    application: &mut ApplicationState,
+    completion_sender: &mpsc::UnboundedSender<Event>,
+    navigation_tasks: &mut HashMap<NavigationToken, JoinHandle<()>>,
+    operation_tasks: &mut HashMap<OperationToken, (CancellationToken, JoinHandle<()>)>,
+    shell: &mut ShellComposition<PtyTerminalSession, TerminalStateEngine, DisabledClipboard>,
+    shell_config: &ShellConfig,
+    shell_size: (u16, u16),
+) -> AppResult<()> {
+    for effect in scripts.tick(application) {
+        match effect {
+            ScriptEffect::Application(effects) => start_effects(
+                effects,
+                completion_sender,
+                navigation_tasks,
+                operation_tasks,
+                shell,
+                shell_config,
+                shell_size,
+            )?,
+            ScriptEffect::Prompt {
+                id,
+                task,
+                script,
+                message,
+            } => {
+                shell.set_status(format!(
+                    "Script prompt #{} ({script}, task {}): {message} [y/n/Esc]",
+                    id.get(),
+                    task.get()
+                ));
+            }
+            ScriptEffect::Progress {
+                label,
+                completed,
+                total,
+            } => {
+                shell.set_status(format!("{label}: {completed}/{total}"));
+            }
+        }
+    }
+    for diagnostic in scripts.take_diagnostics() {
+        shell.set_status(format!(
+            "Disabled script {} ({:?}): {}",
+            diagnostic.script, diagnostic.kind, diagnostic.message
+        ));
+    }
+    Ok(())
 }
 
 fn start_effects(

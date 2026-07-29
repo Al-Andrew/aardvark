@@ -18,6 +18,7 @@ use crossterm::event::{
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum InputAction {
     Command(Command),
+    ScriptCommand(String),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -27,6 +28,7 @@ pub enum InputDispatch {
     Effects(Vec<Effect>),
     EffectsAndShellInput(Vec<Effect>, Vec<u8>),
     ShellInput(Vec<u8>),
+    ScriptCommand(String),
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -209,19 +211,29 @@ impl Keymap {
                         source,
                     })?;
             let command_name = command.as_ref();
-            let name =
-                command_name
-                    .parse::<CommandName>()
-                    .map_err(|_| KeymapError::InvalidCommand {
+            let action = match command_name.parse::<CommandName>() {
+                Ok(name) => {
+                    let command =
+                        Command::from_name(name).map_err(|_| KeymapError::CommandRequiresText {
+                            setting: setting.clone(),
+                            command: command_name.to_owned(),
+                        })?;
+                    InputAction::Command(command)
+                }
+                Err(_)
+                    if command_name.starts_with("script.")
+                        && command_name.len() > "script.".len()
+                        && command_name.len() <= 128 =>
+                {
+                    InputAction::ScriptCommand(command_name.to_owned())
+                }
+                Err(_) => {
+                    return Err(KeymapError::InvalidCommand {
                         setting: setting.clone(),
                         command: command_name.to_owned(),
-                    })?;
-            let command =
-                Command::from_name(name).map_err(|_| KeymapError::CommandRequiresText {
-                    setting: setting.clone(),
-                    command: command_name.to_owned(),
-                })?;
-            let action = InputAction::Command(command);
+                    });
+                }
+            };
             if let Some(previous) = translated.insert(key.clone(), action) {
                 let previous = action_name(&previous);
                 return Err(KeymapError::Duplicate {
@@ -248,6 +260,7 @@ impl Keymap {
             Some(InputAction::Command(command)) => {
                 InputDispatch::Effects(application.handle_event(Event::Command(command)))
             }
+            Some(InputAction::ScriptCommand(command)) => InputDispatch::ScriptCommand(command),
             None => InputDispatch::Ignored,
         }
     }
@@ -260,24 +273,35 @@ impl Keymap {
         shell_viewport: Option<ShellViewport>,
     ) -> InputDispatch {
         if let TerminalEvent::Key(key) = event {
-            if let Some(InputAction::Command(command)) = self.translate(key)
-                && (application.focus() == FocusTarget::Panel || is_global_command(&command))
-            {
-                let previous_focus = application.focus();
-                let dispatch = dispatch_command(application, command);
-                if terminal.focus_reporting && previous_focus != application.focus() {
-                    let focus = match application.focus() {
-                        FocusTarget::Panel => b"\x1b[O".to_vec(),
-                        FocusTarget::Shell => b"\x1b[I".to_vec(),
-                    };
-                    return match dispatch {
-                        InputDispatch::Effects(effects) => {
-                            InputDispatch::EffectsAndShellInput(effects, focus)
+            if let Some(action) = self.translate(key) {
+                match action {
+                    InputAction::ScriptCommand(command)
+                        if application.focus() == FocusTarget::Panel =>
+                    {
+                        return InputDispatch::ScriptCommand(command);
+                    }
+                    InputAction::Command(command)
+                        if application.focus() == FocusTarget::Panel
+                            || is_global_command(&command) =>
+                    {
+                        let previous_focus = application.focus();
+                        let dispatch = dispatch_command(application, command);
+                        if terminal.focus_reporting && previous_focus != application.focus() {
+                            let focus = match application.focus() {
+                                FocusTarget::Panel => b"\x1b[O".to_vec(),
+                                FocusTarget::Shell => b"\x1b[I".to_vec(),
+                            };
+                            return match dispatch {
+                                InputDispatch::Effects(effects) => {
+                                    InputDispatch::EffectsAndShellInput(effects, focus)
+                                }
+                                other => other,
+                            };
                         }
-                        other => other,
-                    };
+                        return dispatch;
+                    }
+                    InputAction::Command(_) | InputAction::ScriptCommand(_) => {}
                 }
-                return dispatch;
             }
             if application.focus() != FocusTarget::Shell
                 || !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
@@ -453,6 +477,7 @@ fn terminal_mouse(
 fn action_name(action: &InputAction) -> String {
     match action {
         InputAction::Command(command) => command.name().as_str().to_owned(),
+        InputAction::ScriptCommand(command) => command.clone(),
     }
 }
 

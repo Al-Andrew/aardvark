@@ -14,6 +14,7 @@ use aardvark_core::{
 };
 use tokio::sync::mpsc;
 
+pub mod scripting;
 pub mod shell;
 
 pub async fn load_local_snapshot(

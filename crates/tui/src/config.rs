@@ -18,6 +18,7 @@ pub struct Config {
     pub theme: Theme,
     pub behavior: Behavior,
     pub shell: ShellConfig,
+    pub scripts: Vec<PathBuf>,
 }
 
 impl Default for Config {
@@ -65,6 +66,7 @@ impl Config {
             theme,
             behavior: raw.behavior,
             shell,
+            scripts: raw.scripts,
         })
     }
 
@@ -370,6 +372,7 @@ struct RawConfig {
     theme: RawTheme,
     behavior: Behavior,
     shell: RawShell,
+    scripts: Vec<PathBuf>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -549,6 +552,35 @@ mod tests {
                 .keymap
                 .translate(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
             Some(InputAction::Command(Command::CursorUp))
+        );
+    }
+
+    #[test]
+    fn script_paths_and_script_command_bindings_are_preserved_for_the_composition_root() {
+        use crate::input::InputAction;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let config = Config::parse(
+            r#"
+                scripts = ["/config/scripts/copy.lua"]
+
+                [[keymap.bindings]]
+                key = "ctrl+l"
+                command = "script.copy-first"
+            "#,
+            "custom.toml",
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.scripts,
+            vec![PathBuf::from("/config/scripts/copy.lua")]
+        );
+        assert_eq!(
+            config
+                .keymap
+                .translate(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL)),
+            Some(InputAction::ScriptCommand("script.copy-first".to_owned()))
         );
     }
 

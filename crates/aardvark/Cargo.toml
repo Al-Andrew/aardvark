@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 aardvark-core = { path = "../core" }
+aardvark-scripting = { path = "../scripting" }
 aardvark-terminal = { path = "../terminal" }
 aardvark-tui = { path = "../tui" }
 crossterm = "0.29.0"
