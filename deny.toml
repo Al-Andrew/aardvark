@@ -4,6 +4,7 @@ unused-allowed-license = "allow"
 allow = [
     "Apache-2.0",
     "MIT",
+    "Unicode-3.0",
 ]
 
 [licenses.private]

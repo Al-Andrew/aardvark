@@ -1,3 +1,5 @@
+pub mod location;
+
 pub trait Location {
     fn display_name(&self) -> &str;
 }
