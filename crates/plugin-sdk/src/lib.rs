@@ -28,10 +28,10 @@ pub struct Request {
     pub payload: Vec<u8>,
 }
 
-#[derive(Clone, Debug)]
 pub struct PluginError {
     status: Status,
     message: String,
+    source: Option<Box<dyn Error + Send + Sync>>,
 }
 
 impl PluginError {
@@ -39,6 +39,19 @@ impl PluginError {
         Self {
             status,
             message: message.into(),
+            source: None,
+        }
+    }
+
+    pub fn with_source(
+        status: Status,
+        message: impl Into<String>,
+        source: impl Error + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            status,
+            message: message.into(),
+            source: Some(Box::new(source)),
         }
     }
 
@@ -57,7 +70,24 @@ impl fmt::Display for PluginError {
     }
 }
 
-impl Error for PluginError {}
+impl fmt::Debug for PluginError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PluginError")
+            .field("status", &self.status)
+            .field("message", &self.message)
+            .field("source", &self.source)
+            .finish()
+    }
+}
+
+impl Error for PluginError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|source| source as &(dyn Error + 'static))
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct CancellationToken(Arc<AtomicBool>);

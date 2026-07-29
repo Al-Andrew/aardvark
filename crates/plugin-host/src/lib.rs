@@ -412,6 +412,10 @@ fn capability_names_to_bits(names: &[String]) -> Result<u64, HostError> {
             "archive.browse" => aardvark_plugin_api::capability::ARCHIVE_BROWSE,
             "archive.extract" => aardvark_plugin_api::capability::ARCHIVE_EXTRACT,
             "archive.create" => aardvark_plugin_api::capability::ARCHIVE_CREATE,
+            "location.download" => aardvark_plugin_api::capability::LOCATION_DOWNLOAD,
+            "location.upload" => aardvark_plugin_api::capability::LOCATION_UPLOAD,
+            "location.rename" => aardvark_plugin_api::capability::LOCATION_RENAME,
+            "location.delete" => aardvark_plugin_api::capability::LOCATION_DELETE,
             _ => {
                 return Err(HostError::InvalidManifest(format!(
                     "unknown capability {name:?}"

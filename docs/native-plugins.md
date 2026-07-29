@@ -33,6 +33,9 @@ completion, and owns the cancellation/completion state.
 Required callback and function-pointer slots use nullable C representations.
 Consumers reject null required slots before calling them.
 
+The bundled FTP plugin's security model, timeouts, retry rules, cleanup, and
+path encoding are documented in [FTP and explicit FTPS locations](ftp-ftps.md).
+
 The v0 host table contains its header and zeroed reserved append-only space. It
 grants no private filesystem, archive, UI, allocation, or operation-engine
 access. Safe host calls into a plugin context are serialized, so plugins need
@@ -57,3 +60,34 @@ representable as Unicode by their format libraries; creation reports
 non-Unicode native names instead of silently changing them. Links are
 intentionally rejected rather than materialized. Resource defaults are
 defensive policy, not a sandbox against a malicious native plugin.
+
+## FTP location plugin
+
+The bundled FTP plugin is another ordinary `location.v0` ABI consumer and
+receives no privileged host services. It supports FTP and explicit FTPS
+(`AUTH TLS`), passive and active data connections, browsing, streaming upload
+and download, rename, and file or directory deletion.
+
+Plain FTP is reported as **UNENCRYPTED** because its credentials and content
+are visible to the network. FTPS validates the server certificate and hostname
+against the platform-independent Mozilla root set by default. There is no
+certificate-validation bypass.
+
+Location payload v0 uses length-prefixed fields. Every request begins with
+`host`, decimal `port`, `ftp` or `ftps`, `passive` or `active`, `username`,
+`password`, and an optional DER-encoded additional trust root (empty for the
+default roots). Connect has no further fields; browse adds a remote path; download
+adds a remote path and native local path; upload adds a native local path and
+remote path; rename adds old and new remote paths; delete adds a remote path
+and `file` or `directory`. Remote paths reject NUL, carriage return, and line
+feed to prevent command injection. Credentials are zeroed when a request
+finishes and are never included in errors or debug output.
+
+Transfers use a fixed 64 KiB buffer. Downloads are written to a unique sibling
+partial file, synced, and renamed into place; the destination must not already
+exist. Uploads use a unique remote sibling name and are published with FTP
+rename. Cancellation or an interrupted transfer aborts the data command and
+best-effort deletes the partial. Retrying the operation starts from byte zero.
+TCP establishment is retried once, but authentication, TLS negotiation, and
+mutations are never automatically replayed. Each operation establishes a new
+session, so retrying after a dropped session has explicit reconnect semantics.

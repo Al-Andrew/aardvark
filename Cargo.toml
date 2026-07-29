@@ -8,8 +8,13 @@ members = [
     "crates/terminal",
     "crates/tui",
     "plugins/archive",
+    "plugins/ftp",
 ]
 resolver = "3"
+
+[patch.crates-io]
+# Security patch: upstream 10.0.1 logs USER/PASS command arguments.
+suppaftp = { path = "vendor/suppaftp" }
 
 [workspace.package]
 edition = "2024"

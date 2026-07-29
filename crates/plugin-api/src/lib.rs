@@ -102,6 +102,10 @@ pub mod capability {
     pub const ARCHIVE_BROWSE: u64 = 1 << 1;
     pub const ARCHIVE_EXTRACT: u64 = 1 << 2;
     pub const ARCHIVE_CREATE: u64 = 1 << 3;
+    pub const LOCATION_DOWNLOAD: u64 = 1 << 4;
+    pub const LOCATION_UPLOAD: u64 = 1 << 5;
+    pub const LOCATION_RENAME: u64 = 1 << 6;
+    pub const LOCATION_DELETE: u64 = 1 << 7;
 }
 
 /// Built-in operation kinds. Plugins may use values at or above 65,536.
@@ -113,6 +117,12 @@ impl OperationKind {
     pub const ARCHIVE_BROWSE: Self = Self(1);
     pub const ARCHIVE_EXTRACT: Self = Self(2);
     pub const ARCHIVE_CREATE: Self = Self(3);
+    pub const LOCATION_CONNECT: Self = Self(4);
+    pub const LOCATION_BROWSE: Self = Self(5);
+    pub const LOCATION_DOWNLOAD: Self = Self(6);
+    pub const LOCATION_UPLOAD: Self = Self(7);
+    pub const LOCATION_RENAME: Self = Self(8);
+    pub const LOCATION_DELETE: Self = Self(9);
 }
 
 /// Unit attached to progress values.

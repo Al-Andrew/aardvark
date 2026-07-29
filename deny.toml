@@ -5,10 +5,14 @@ allow = [
     "Apache-2.0",
     # winx supplies cap-primitives' Windows handle-relative filesystem layer.
     "Apache-2.0 WITH LLVM-exception",
+    # rustls uses subtle for constant-time cryptographic primitives.
+    "BSD-3-Clause",
     # Bundled 7z decoding supports bzip2-compressed and PPMd streams rather
     # than only the encoder's default LZMA2 method.
     "bzip2-1.0.6",
     "CC0-1.0",
+    # Mozilla's public root certificate dataset used by explicit FTPS.
+    "CDLA-Permissive-2.0",
     "MIT-0",
     # libloading's small cross-platform dynamic-library wrapper.
     "ISC",

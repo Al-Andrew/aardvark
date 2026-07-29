@@ -26,6 +26,19 @@ typedef int32_t aardvark_status;
 typedef uint32_t aardvark_operation_kind;
 typedef uint32_t aardvark_progress_unit;
 
+#define AARDVARK_LOCATION_CONNECT ((aardvark_operation_kind)4)
+#define AARDVARK_LOCATION_BROWSE ((aardvark_operation_kind)5)
+#define AARDVARK_LOCATION_DOWNLOAD ((aardvark_operation_kind)6)
+#define AARDVARK_LOCATION_UPLOAD ((aardvark_operation_kind)7)
+#define AARDVARK_LOCATION_RENAME ((aardvark_operation_kind)8)
+#define AARDVARK_LOCATION_DELETE ((aardvark_operation_kind)9)
+
+#define AARDVARK_CAP_LOCATION_BROWSE (UINT64_C(1) << 0)
+#define AARDVARK_CAP_LOCATION_DOWNLOAD (UINT64_C(1) << 4)
+#define AARDVARK_CAP_LOCATION_UPLOAD (UINT64_C(1) << 5)
+#define AARDVARK_CAP_LOCATION_RENAME (UINT64_C(1) << 6)
+#define AARDVARK_CAP_LOCATION_DELETE (UINT64_C(1) << 7)
+
 #if defined(__cplusplus)
 static_assert(sizeof(aardvark_status) == 4, "aardvark_status must be 32-bit");
 static_assert(sizeof(aardvark_operation_kind) == 4,

@@ -1,0 +1,28 @@
+[package]
+name = "aardvark-ftp-plugin"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+aardvark-plugin-api = { path = "../../crates/plugin-api" }
+aardvark-plugin-sdk = { path = "../../crates/plugin-sdk" }
+suppaftp = { version = "10.0.1", default-features = false, features = ["rustls-ring"] }
+webpki-roots = "1.0.6"
+zeroize = "1.8.2"
+
+[dev-dependencies]
+libunftp = { version = "0.23.0", default-features = false, features = ["ring"] }
+rcgen = "0.14.5"
+socket2 = "0.6.1"
+tempfile = "3.27.0"
+tokio = { version = "1.49.0", features = ["rt-multi-thread"] }
+unftp-sbe-fs = "0.4.0"
+aardvark-plugin-host = { path = "../../crates/plugin-host" }
+
+[lints]
+workspace = true

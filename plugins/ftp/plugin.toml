@@ -1,0 +1,15 @@
+id = "org.aardvark.ftp"
+version = "0.1.0"
+library = "aardvark_ftp_plugin"
+interfaces = ["location.v0"]
+capabilities = [
+  "location.browse",
+  "location.download",
+  "location.upload",
+  "location.rename",
+  "location.delete",
+]
+
+[abi]
+min = 0
+max = 0
