@@ -3,6 +3,15 @@ confidence-threshold = 0.8
 unused-allowed-license = "allow"
 allow = [
     "Apache-2.0",
+    # winx supplies cap-primitives' Windows handle-relative filesystem layer.
+    "Apache-2.0 WITH LLVM-exception",
+    # Bundled 7z decoding supports bzip2-compressed and PPMd streams rather
+    # than only the encoder's default LZMA2 method.
+    "bzip2-1.0.6",
+    "CC0-1.0",
+    "MIT-0",
+    # libloading's small cross-platform dynamic-library wrapper.
+    "ISC",
     "MIT",
     "Unicode-3.0",
     "Zlib",

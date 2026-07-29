@@ -3,8 +3,11 @@ members = [
     "crates/aardvark",
     "crates/core",
     "crates/plugin-api",
+    "crates/plugin-host",
+    "crates/plugin-sdk",
     "crates/terminal",
     "crates/tui",
+    "plugins/archive",
 ]
 resolver = "3"
 

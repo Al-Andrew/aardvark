@@ -1,0 +1,14 @@
+id = "org.aardvark.archive"
+version = "0.1.0"
+library = "aardvark_archive_plugin"
+interfaces = ["location.v0", "archive.v0"]
+capabilities = [
+  "location.browse",
+  "archive.browse",
+  "archive.extract",
+  "archive.create",
+]
+
+[abi]
+min = 0
+max = 0
