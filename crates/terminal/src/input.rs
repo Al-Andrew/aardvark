@@ -173,6 +173,16 @@ pub fn encode_mouse(
 ) -> Vec<u8> {
     use crate::state::MouseProtocol;
     if state.mouse_protocol == MouseProtocol::None
+        && state.alternate_screen
+        && state.alternate_scroll
+    {
+        return match button {
+            Some(MouseButton::WheelUp) if kind == MouseKind::Press => b"\x1b[A".to_vec(),
+            Some(MouseButton::WheelDown) if kind == MouseKind::Press => b"\x1b[B".to_vec(),
+            _ => Vec::new(),
+        };
+    }
+    if state.mouse_protocol == MouseProtocol::None
         || state.mouse_protocol == MouseProtocol::X10 && kind != MouseKind::Press
         || state.mouse_protocol == MouseProtocol::Normal
             && matches!(kind, MouseKind::Drag | MouseKind::Move)
@@ -254,6 +264,7 @@ mod tests {
                 visible: true,
                 shape: crate::state::CursorShape::Block,
                 blinking: false,
+                color: TerminalColor::DefaultCursor,
             },
             alternate_screen: false,
             bracketed_paste: false,
@@ -262,6 +273,7 @@ mod tests {
             utf8_mouse: false,
             focus_reporting: false,
             application_cursor: false,
+            alternate_scroll: false,
         }
     }
 
@@ -307,6 +319,36 @@ mod tests {
                 &terminal
             ),
             b"\x1b[<0;3;4M"
+        );
+    }
+
+    #[test]
+    fn alternate_scroll_translates_wheel_events_without_mouse_reporting() {
+        let mut terminal = state();
+        terminal.alternate_screen = true;
+        terminal.alternate_scroll = true;
+
+        assert_eq!(
+            encode_mouse(
+                MouseKind::Press,
+                Some(MouseButton::WheelUp),
+                Modifiers::default(),
+                2,
+                3,
+                &terminal
+            ),
+            b"\x1b[A"
+        );
+        assert_eq!(
+            encode_mouse(
+                MouseKind::Press,
+                Some(MouseButton::WheelDown),
+                Modifiers::default(),
+                2,
+                3,
+                &terminal
+            ),
+            b"\x1b[B"
         );
     }
 

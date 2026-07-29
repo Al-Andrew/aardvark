@@ -704,4 +704,44 @@ mod tests {
             InputDispatch::Quit
         );
     }
+
+    #[test]
+    fn shell_route_applies_viewport_coordinates_mouse_modes_and_bracketed_paste() {
+        let mut keymap = Keymap::from_bindings([("ctrl+o", "shell.focus")]).unwrap();
+        let mut application = ApplicationState::new(snapshot("left", &[]), snapshot("right", &[]));
+        application.handle_event(Event::Command(Command::FocusShell));
+        let mut state = TerminalStateEngine::new(GridSize::new(10, 4));
+        state.feed(b"\x1b[?1000;1006;2004h");
+        let terminal = state.snapshot();
+        let viewport = ShellViewport {
+            x: 5,
+            y: 2,
+            width: 10,
+            height: 4,
+        };
+
+        assert_eq!(
+            keymap.route(
+                &mut application,
+                TerminalEvent::Mouse(crossterm::event::MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: 7,
+                    row: 5,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                &terminal,
+                Some(viewport),
+            ),
+            InputDispatch::ShellInput(b"\x1b[<0;3;4M".to_vec())
+        );
+        assert_eq!(
+            keymap.route(
+                &mut application,
+                TerminalEvent::Paste("one\ntwo".to_owned()),
+                &terminal,
+                Some(viewport),
+            ),
+            InputDispatch::ShellInput(b"\x1b[200~one\ntwo\x1b[201~".to_vec())
+        );
+    }
 }

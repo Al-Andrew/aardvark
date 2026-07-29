@@ -62,8 +62,9 @@ mod tests {
         collections::VecDeque,
         convert::Infallible,
         io,
+        rc::Rc,
         sync::Arc,
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     use aardvark_terminal::{
@@ -144,6 +145,7 @@ mod tests {
                     visible: true,
                     shape: CursorShape::Block,
                     blinking: false,
+                    color: aardvark_terminal::state::TerminalColor::DefaultCursor,
                 },
                 alternate_screen: false,
                 bracketed_paste: false,
@@ -152,6 +154,7 @@ mod tests {
                 utf8_mouse: false,
                 focus_reporting: false,
                 application_cursor: false,
+                alternate_scroll: false,
             }
         }
 
@@ -262,6 +265,66 @@ mod tests {
         assert!(!shell.queue_input(&vec![0; MAX_PENDING_INPUT_BYTES + 1]));
         assert!(shell.status().unwrap().contains("retry"));
         assert_eq!(shell.pending_input_bytes(), 0);
+    }
+
+    #[test]
+    fn session_replacement_never_waits_for_previous_lifecycle_cleanup() {
+        struct SlowTimeoutSession {
+            shutdowns: Rc<Cell<usize>>,
+        }
+
+        impl TerminalSession for SlowTimeoutSession {
+            type Error = io::Error;
+
+            fn try_send_input(&self, _input: &[u8]) -> Result<(), InputError> {
+                Ok(())
+            }
+
+            fn poll_event(&mut self) -> Result<Option<SessionEvent>, Self::Error> {
+                Ok(None)
+            }
+
+            fn resize(&self, _size: TerminalSize) -> Result<(), Self::Error> {
+                Ok(())
+            }
+
+            fn shutdown(&mut self) -> Result<(), Self::Error> {
+                self.shutdowns.set(self.shutdowns.get() + 1);
+                Ok(())
+            }
+
+            fn shutdown_timeout(
+                &mut self,
+                _timeout: Duration,
+            ) -> Result<ShutdownStatus, Self::Error> {
+                std::thread::sleep(Duration::from_millis(250));
+                panic!("session replacement must not call shutdown_timeout");
+            }
+        }
+
+        fn state() -> CountingState {
+            CountingState {
+                fed: 0,
+                events: VecDeque::new(),
+            }
+        }
+
+        let shutdowns = Rc::new(Cell::new(0));
+        let old = SlowTimeoutSession {
+            shutdowns: Rc::clone(&shutdowns),
+        };
+        let replacement = SlowTimeoutSession {
+            shutdowns: Rc::new(Cell::new(0)),
+        };
+        let mut shell = ShellComposition::new(old, state(), FakeClipboard::default());
+        let started = Instant::now();
+
+        shell
+            .replace_session_nonblocking(replacement, state())
+            .unwrap();
+
+        assert_eq!(shutdowns.get(), 1);
+        assert!(started.elapsed() < Duration::from_millis(100));
     }
 }
 
@@ -409,6 +472,12 @@ where
         self.pending_input_bytes = 0;
         self.pending_output.clear();
         self.title = None;
+    }
+
+    pub fn replace_session_nonblocking(&mut self, session: S, terminal: T) -> Result<(), S::Error> {
+        self.session.shutdown()?;
+        self.replace_session(session, terminal);
+        Ok(())
     }
 
     pub fn terminal_mut(&mut self) -> &mut T {

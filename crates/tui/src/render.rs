@@ -332,6 +332,14 @@ fn render_shell(
         && terminal.cursor.column < inner.width
         && terminal.cursor.row < inner.height
     {
+        buffer[(
+            inner.x + terminal.cursor.column,
+            inner.y + terminal.cursor.row,
+        )]
+            .set_bg(terminal_color(
+                terminal.cursor.color,
+                theme.cursor_background,
+            ));
         frame.set_cursor_position((
             inner.x + terminal.cursor.column,
             inner.y + terminal.cursor.row,
@@ -341,7 +349,9 @@ fn render_shell(
 
 fn terminal_color(color: TerminalColor, default: Color) -> Color {
     match color {
-        TerminalColor::DefaultForeground | TerminalColor::DefaultBackground => default,
+        TerminalColor::DefaultForeground
+        | TerminalColor::DefaultBackground
+        | TerminalColor::DefaultCursor => default,
         TerminalColor::Indexed(index) => Color::Indexed(index),
         TerminalColor::Rgb(red, green, blue) => Color::Rgb(red, green, blue),
     }
@@ -608,6 +618,71 @@ mod tests {
             .unwrap();
         assert!(line(&terminal, 0).contains("Shell"));
         assert!(!line(&terminal, 0).contains("LEFT"));
+    }
+
+    #[test]
+    fn shell_renders_unicode_width_colors_and_attributes_from_terminal_cells() {
+        let mut application = ApplicationState::new(snapshot("LEFT", &[]), snapshot("RIGHT", &[]));
+        application.handle_event(Event::Command(Command::ToggleShellMaximized));
+        let mut shell = TerminalStateEngine::new(GridSize::new(20, 3));
+        shell.feed("\x1b[1;3;4;7;31;44m界".as_bytes());
+        let config = crate::config::Config::default();
+        let mut terminal = Terminal::new(TestBackend::new(22, 5)).unwrap();
+
+        terminal
+            .draw(|frame| {
+                render_with_shell(
+                    frame,
+                    &application,
+                    Some(&shell.snapshot()),
+                    &config.theme,
+                    &config.behavior,
+                )
+            })
+            .unwrap();
+
+        let rendered = &terminal.backend().buffer()[(1, 1)];
+        assert_eq!(rendered.symbol(), "界");
+        assert_eq!(rendered.fg, Color::Indexed(4));
+        assert_eq!(rendered.bg, Color::Indexed(1));
+        assert!(rendered.modifier.contains(Modifier::BOLD));
+        assert!(rendered.modifier.contains(Modifier::ITALIC));
+        assert!(rendered.modifier.contains(Modifier::UNDERLINED));
+        assert_eq!(terminal.backend().buffer()[(2, 1)].symbol(), " ");
+    }
+
+    #[test]
+    fn shell_renders_runtime_palette_mutations_from_terminal_snapshot() {
+        let mut application = ApplicationState::new(snapshot("LEFT", &[]), snapshot("RIGHT", &[]));
+        application.handle_event(Event::Command(Command::ToggleShellMaximized));
+        let mut shell = TerminalStateEngine::new(GridSize::new(20, 3));
+        shell.feed(
+            b"\x1b]4;1;rgb:12/34/56\x07\
+              \x1b]10;rgb:65/43/21\x07\
+              \x1b]11;rgb:ab/cd/ef\x07\
+              \x1b]12;rgb:fe/dc/ba\x07\
+              \x1b[31mI\x1b[39;49mD",
+        );
+        let config = crate::config::Config::default();
+        let mut terminal = Terminal::new(TestBackend::new(22, 5)).unwrap();
+
+        terminal
+            .draw(|frame| {
+                render_with_shell(
+                    frame,
+                    &application,
+                    Some(&shell.snapshot()),
+                    &config.theme,
+                    &config.behavior,
+                )
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(1, 1)].fg, Color::Rgb(0x12, 0x34, 0x56));
+        assert_eq!(buffer[(2, 1)].fg, Color::Rgb(0x65, 0x43, 0x21));
+        assert_eq!(buffer[(2, 1)].bg, Color::Rgb(0xab, 0xcd, 0xef));
+        assert_eq!(buffer[(3, 1)].bg, Color::Rgb(0xfe, 0xdc, 0xba));
     }
 
     #[test]

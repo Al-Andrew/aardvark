@@ -12,7 +12,8 @@ use aardvark::{
 };
 use aardvark_core::{
     application::{ApplicationState, Effect, Event, NavigationToken, OperationToken},
-    location::local::LocalLocation,
+    location::LocationId,
+    location::local::{LocalLocation, LocalLocationError},
     operation::CancellationToken,
 };
 use aardvark_scripting::{Limits as ScriptLimits, PromptResponse, RuntimeEvent as ScriptEvent};
@@ -38,6 +39,7 @@ use ratatui::{Terminal, backend::CrosstermBackend};
 use tokio::{sync::mpsc, task::JoinHandle, time};
 
 type AppResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
+const INPUT_EVENTS_PER_FRAME: usize = 32;
 
 #[tokio::main]
 async fn main() {
@@ -128,7 +130,7 @@ async fn run_interactive() -> AppResult<()> {
         })?;
         apply_cursor_style(&shell_snapshot)?;
 
-        if event::poll(Duration::ZERO)? {
+        for input_event in drain_ready_events(|| event::poll(Duration::ZERO), event::read)? {
             let area = terminal.size()?;
             let viewport = render::shell_area(area.into(), &application).and_then(|area| {
                 let width = area.width.saturating_sub(2);
@@ -140,7 +142,6 @@ async fn run_interactive() -> AppResult<()> {
                     height,
                 })
             });
-            let input_event = event::read()?;
             if let crossterm::event::Event::Key(key) = &input_event {
                 if key.code == crossterm::event::KeyCode::Esc {
                     scripts.cancel_all();
@@ -273,6 +274,17 @@ async fn run_interactive() -> AppResult<()> {
     }
 }
 
+fn drain_ready_events(
+    mut poll: impl FnMut() -> io::Result<bool>,
+    mut read: impl FnMut() -> io::Result<crossterm::event::Event>,
+) -> io::Result<Vec<crossterm::event::Event>> {
+    let mut events = Vec::with_capacity(INPUT_EVENTS_PER_FRAME);
+    while events.len() < INPUT_EVENTS_PER_FRAME && poll()? {
+        events.push(read()?);
+    }
+    Ok(events)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_script_tick(
     scripts: &mut ScriptHost,
@@ -353,28 +365,27 @@ fn start_effects(
                 }
             }
             Effect::SyncShellToPanel { location, .. } => {
-                let location = LocalLocation::from_identity(&location)?;
-                let synchronized =
-                    shell_config.for_initial_directory(location.root().to_path_buf());
+                let synchronized = match shell_config_for_location(shell_config, &location) {
+                    Ok(synchronized) => synchronized,
+                    Err(error) => {
+                        shell.set_status(format!(
+                            "Could not synchronize the shell: the active panel is not a usable local directory ({error})"
+                        ));
+                        continue;
+                    }
+                };
                 match PtyTerminalSession::spawn(
                     synchronized,
                     TerminalSize::new(shell_size.0, shell_size.1),
                 ) {
                     Ok(session) => {
-                        let shutdown = shell
-                            .session_mut()
-                            .shutdown_timeout(Duration::from_millis(250))?;
-                        shell.replace_session(
+                        shell.replace_session_nonblocking(
                             session,
                             TerminalStateEngine::new(GridSize::new(shell_size.0, shell_size.1)),
+                        )?;
+                        shell.set_status(
+                            "Opened a synchronized shell; previous shell cleanup continues in the lifecycle worker",
                         );
-                        if shutdown == ShutdownStatus::TimedOut {
-                            shell.set_status(
-                                "Opened synchronized shell; previous shell cleanup continues in the lifecycle worker",
-                            );
-                        } else {
-                            shell.set_status("Opened a new shell in the active panel directory");
-                        }
                     }
                     Err(error) => shell.set_status(format!(
                         "Could not open a shell in the active panel directory: {error}"
@@ -404,6 +415,14 @@ fn start_effects(
         }
     }
     Ok(())
+}
+
+fn shell_config_for_location(
+    shell_config: &ShellConfig,
+    location: &LocationId,
+) -> Result<ShellConfig, LocalLocationError> {
+    LocalLocation::from_identity(location)
+        .map(|location| shell_config.for_initial_directory(location.root().to_path_buf()))
 }
 
 fn resize_shell(
@@ -485,5 +504,67 @@ impl Drop for TerminalGuard {
             LeaveAlternateScreen
         );
         let _ = disable_raw_mode();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        cell::{Cell, RefCell},
+        collections::VecDeque,
+        rc::Rc,
+    };
+
+    use aardvark_core::location::{IdentityFactory, LocationSession};
+    use crossterm::event::Event as CrosstermEvent;
+
+    use super::*;
+
+    #[test]
+    fn shell_sync_rejects_non_local_locations_without_panicking() {
+        let remote = IdentityFactory::new("remote-test")
+            .unwrap()
+            .location_from_bytes(b"/not/a/local/path");
+
+        let error = shell_config_for_location(&ShellConfig::default(), &remote).unwrap_err();
+
+        assert!(error.to_string().contains("local provider"));
+    }
+
+    #[test]
+    fn shell_sync_uses_the_exact_local_panel_directory() {
+        let directory = std::env::temp_dir();
+        let location = LocalLocation::new(&directory).unwrap();
+
+        let synchronized =
+            shell_config_for_location(&ShellConfig::default(), location.identity()).unwrap();
+
+        assert_eq!(
+            synchronized.initial_directory,
+            Some(std::path::absolute(directory).unwrap())
+        );
+    }
+
+    #[test]
+    fn input_bursts_are_bounded_so_other_frame_work_keeps_running() {
+        let pending = RefCell::new(VecDeque::from(vec![
+            CrosstermEvent::FocusGained;
+            INPUT_EVENTS_PER_FRAME + 7
+        ]));
+        let polls = Rc::new(Cell::new(0));
+        let poll_count = Rc::clone(&polls);
+
+        let drained = drain_ready_events(
+            || {
+                poll_count.set(poll_count.get() + 1);
+                Ok(!pending.borrow().is_empty())
+            },
+            || Ok(pending.borrow_mut().pop_front().unwrap()),
+        )
+        .unwrap();
+
+        assert_eq!(drained.len(), INPUT_EVENTS_PER_FRAME);
+        assert_eq!(pending.borrow().len(), 7);
+        assert_eq!(polls.get(), INPUT_EVENTS_PER_FRAME);
     }
 }
