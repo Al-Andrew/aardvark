@@ -1,10 +1,12 @@
 use std::{
+    collections::BTreeMap,
     error::Error,
     ffi::OsString,
     fmt, fs, io,
     path::{Path, PathBuf},
 };
 
+use aardvark_terminal::ShellConfig;
 use ratatui::style::Color;
 use serde::Deserialize;
 
@@ -15,6 +17,7 @@ pub struct Config {
     pub keymap: Keymap,
     pub theme: Theme,
     pub behavior: Behavior,
+    pub shell: ShellConfig,
 }
 
 impl Default for Config {
@@ -50,10 +53,18 @@ impl Config {
                 message,
             }
         })?;
+        let shell = shell_config_from_raw(raw.shell).map_err(|(setting, message)| {
+            ConfigError::InvalidSetting {
+                path: path.clone(),
+                setting,
+                message,
+            }
+        })?;
         Ok(Self {
             keymap,
             theme,
             behavior: raw.behavior,
+            shell,
         })
     }
 
@@ -358,6 +369,7 @@ struct RawConfig {
     keymap: RawKeymap,
     theme: RawTheme,
     behavior: Behavior,
+    shell: RawShell,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -371,6 +383,36 @@ struct RawKeymap {
 struct RawBinding {
     key: String,
     command: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawShell {
+    executable: Option<String>,
+    args: Vec<String>,
+    environment: BTreeMap<String, String>,
+    initial_directory: Option<PathBuf>,
+}
+
+fn shell_config_from_raw(raw: RawShell) -> Result<ShellConfig, (String, String)> {
+    let mut shell = ShellConfig::default();
+    if let Some(executable) = raw.executable {
+        if executable.is_empty() {
+            return Err((
+                "shell.executable".to_owned(),
+                "shell executable must not be empty".to_owned(),
+            ));
+        }
+        shell.executable = executable.into();
+    }
+    shell.args = raw.args.into_iter().map(OsString::from).collect();
+    shell.environment = raw
+        .environment
+        .into_iter()
+        .map(|(name, value)| (name.into(), value.into()))
+        .collect();
+    shell.initial_directory = raw.initial_directory;
+    Ok(shell)
 }
 
 #[derive(Debug, Deserialize)]
@@ -498,6 +540,37 @@ mod tests {
                 .translate(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
             Some(InputAction::Command(Command::CursorUp))
         );
+    }
+
+    #[test]
+    fn shell_configuration_preserves_platform_defaults_and_accepts_overrides() {
+        let defaults = Config::default();
+        assert!(!defaults.shell.executable.is_empty());
+        assert!(defaults.shell.args.is_empty());
+        assert!(defaults.shell.environment.is_empty());
+        assert!(defaults.shell.initial_directory.is_none());
+
+        let config = Config::parse(
+            r#"
+                [shell]
+                executable = "/bin/sh"
+                args = ["-l"]
+                initial_directory = "/tmp"
+
+                [shell.environment]
+                TERM = "xterm-256color"
+            "#,
+            "custom.toml",
+        )
+        .unwrap();
+
+        assert_eq!(config.shell.executable, OsString::from("/bin/sh"));
+        assert_eq!(config.shell.args, vec![OsString::from("-l")]);
+        assert_eq!(
+            config.shell.environment.get(&OsString::from("TERM")),
+            Some(&OsString::from("xterm-256color"))
+        );
+        assert_eq!(config.shell.initial_directory, Some(PathBuf::from("/tmp")));
     }
 
     #[test]
