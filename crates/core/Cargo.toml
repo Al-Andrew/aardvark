@@ -9,7 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-tokio = { version = "1.53.1", features = ["fs"] }
+tokio = { version = "1.53.1", features = ["fs", "io-util"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

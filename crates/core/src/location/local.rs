@@ -1,15 +1,17 @@
 use std::{
     error::Error,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fmt, io,
     path::{Path, PathBuf},
+    pin::Pin,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
-use tokio::fs;
+use tokio::{fs, io::AsyncWrite};
 
 use super::{
-    Capabilities, Entry, EntryId, EntryKind, EntryMetadata, IdentityFactory, LocationId,
-    LocationSession, SessionFuture,
+    Capabilities, Entry, EntryId, EntryKind, EntryMetadata, EntryReader, ExistingEntryPolicy,
+    IdentityFactory, LocationId, LocationSession, PendingWrite, SessionFuture,
 };
 
 #[derive(Clone, Debug)]
@@ -111,6 +113,248 @@ impl LocationSession for LocalLocation {
             ))
         })
     }
+
+    fn open_read<'a>(&'a self, entry: &'a EntryId) -> SessionFuture<'a, EntryReader, Self::Error> {
+        Box::pin(async move {
+            let path = self.entry_path(entry)?;
+            let file = fs::File::open(&path)
+                .await
+                .map_err(|source| LocalLocationError::io("read", &path, source))?;
+            Ok(Box::pin(file) as EntryReader)
+        })
+    }
+
+    fn begin_write<'a>(
+        &'a self,
+        name: &'a OsStr,
+    ) -> SessionFuture<'a, Box<dyn PendingWrite<Error = Self::Error>>, Self::Error> {
+        Box::pin(async move {
+            let destination = self.child_path(name)?;
+            static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(1);
+            let temporary = self.root.join(format!(
+                ".aardvark-transfer-{}-{}.tmp",
+                std::process::id(),
+                NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed)
+            ));
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
+                .await
+                .map_err(|source| {
+                    LocalLocationError::io("create temporary output", &temporary, source)
+                })?;
+            Ok(Box::new(LocalPendingWrite {
+                file: Some(file),
+                temporary,
+                destination,
+                identity: self.identity.clone(),
+            }) as Box<dyn PendingWrite<Error = Self::Error>>)
+        })
+    }
+
+    fn create_directory<'a>(&'a self, name: &'a OsStr) -> SessionFuture<'a, Entry, Self::Error> {
+        Box::pin(async move {
+            let path = self.child_path(name)?;
+            fs::create_dir(&path)
+                .await
+                .map_err(|source| LocalLocationError::io("create directory", &path, source))?;
+            self.entry_for_path(path, EntryKind::Directory)
+        })
+    }
+
+    fn rename<'a>(
+        &'a self,
+        entry: &'a EntryId,
+        new_name: &'a OsStr,
+        existing: ExistingEntryPolicy,
+    ) -> SessionFuture<'a, Entry, Self::Error> {
+        Box::pin(async move {
+            let source = self.entry_path(entry)?;
+            let destination = self.child_path(new_name)?;
+            if existing == ExistingEntryPolicy::Fail
+                && fs::try_exists(&destination).await.map_err(|error| {
+                    LocalLocationError::io("check rename destination", &destination, error)
+                })?
+            {
+                return Err(LocalLocationError::Conflict(destination));
+            }
+            if existing == ExistingEntryPolicy::Replace
+                && cfg!(windows)
+                && fs::try_exists(&destination).await.map_err(|error| {
+                    LocalLocationError::io("check rename destination", &destination, error)
+                })?
+            {
+                let metadata = fs::symlink_metadata(&destination).await.map_err(|error| {
+                    LocalLocationError::io("inspect rename destination", &destination, error)
+                })?;
+                if metadata.is_dir() {
+                    fs::remove_dir(&destination).await
+                } else {
+                    fs::remove_file(&destination).await
+                }
+                .map_err(|error| {
+                    LocalLocationError::io("replace rename destination", &destination, error)
+                })?;
+            }
+            fs::rename(&source, &destination)
+                .await
+                .map_err(|error| LocalLocationError::io("rename", &source, error))?;
+            let metadata = fs::symlink_metadata(&destination).await.map_err(|source| {
+                LocalLocationError::io("inspect renamed", &destination, source)
+            })?;
+            self.entry_for_path(destination, entry_kind(&metadata.file_type()))
+        })
+    }
+
+    fn delete<'a>(&'a self, entry: &'a EntryId) -> SessionFuture<'a, (), Self::Error> {
+        Box::pin(async move {
+            let path = self.entry_path(entry)?;
+            let metadata = fs::symlink_metadata(&path)
+                .await
+                .map_err(|source| LocalLocationError::io("inspect before delete", &path, source))?;
+            let result = if metadata.is_dir() {
+                fs::remove_dir_all(&path).await
+            } else {
+                fs::remove_file(&path).await
+            };
+            result.map_err(|source| LocalLocationError::io("delete", &path, source))
+        })
+    }
+}
+
+impl LocalLocation {
+    fn child_path(&self, name: &OsStr) -> Result<PathBuf, LocalLocationError> {
+        use std::path::Component;
+
+        let path = Path::new(name);
+        let mut components = path.components();
+        if !matches!(
+            (components.next(), components.next()),
+            (Some(Component::Normal(_)), None)
+        ) {
+            return Err(LocalLocationError::InvalidName(name.to_owned()));
+        }
+        Ok(self.root.join(path))
+    }
+
+    fn entry_path(&self, entry: &EntryId) -> Result<PathBuf, LocalLocationError> {
+        if entry.location() != &self.identity {
+            return Err(LocalLocationError::ForeignEntry);
+        }
+        Ok(PathBuf::from(entry.native_key()))
+    }
+
+    fn entry_for_path(&self, path: PathBuf, kind: EntryKind) -> Result<Entry, LocalLocationError> {
+        let name = path
+            .file_name()
+            .ok_or_else(|| LocalLocationError::InvalidName(OsString::new()))?
+            .to_owned();
+        IdentityFactory::local()
+            .entry_from_native(&self.identity, path.as_os_str(), name, kind)
+            .map_err(|_| LocalLocationError::ForeignLocation)
+    }
+}
+
+struct LocalPendingWrite {
+    file: Option<fs::File>,
+    temporary: PathBuf,
+    destination: PathBuf,
+    identity: LocationId,
+}
+
+impl PendingWrite for LocalPendingWrite {
+    type Error = LocalLocationError;
+
+    fn writer(&mut self) -> Pin<&mut (dyn AsyncWrite + Send)> {
+        let file = self
+            .file
+            .as_mut()
+            .expect("pending local write has not been finalized");
+        let pinned: Pin<&mut fs::File> = Pin::new(file);
+        pinned
+    }
+
+    fn commit(
+        mut self: Box<Self>,
+        existing: ExistingEntryPolicy,
+    ) -> SessionFuture<'static, Entry, Self::Error> {
+        Box::pin(async move {
+            let mut file = self
+                .file
+                .take()
+                .expect("pending local write has not been finalized");
+            tokio::io::AsyncWriteExt::flush(&mut file)
+                .await
+                .map_err(|source| {
+                    LocalLocationError::io("flush temporary output", &self.temporary, source)
+                })?;
+            file.sync_all().await.map_err(|source| {
+                LocalLocationError::io("sync temporary output", &self.temporary, source)
+            })?;
+            drop(file);
+
+            if existing == ExistingEntryPolicy::Fail
+                && fs::try_exists(&self.destination).await.map_err(|source| {
+                    LocalLocationError::io("check destination", &self.destination, source)
+                })?
+            {
+                return Err(LocalLocationError::Conflict(self.destination.clone()));
+            }
+            if existing == ExistingEntryPolicy::Replace
+                && cfg!(windows)
+                && fs::try_exists(&self.destination).await.map_err(|source| {
+                    LocalLocationError::io("check destination", &self.destination, source)
+                })?
+            {
+                fs::remove_file(&self.destination).await.map_err(|source| {
+                    LocalLocationError::io("replace", &self.destination, source)
+                })?;
+            }
+            fs::rename(&self.temporary, &self.destination)
+                .await
+                .map_err(|source| {
+                    LocalLocationError::io("publish temporary output", &self.destination, source)
+                })?;
+            let name = self
+                .destination
+                .file_name()
+                .expect("child path has a name")
+                .to_owned();
+            IdentityFactory::local()
+                .entry_from_native(
+                    &self.identity,
+                    self.destination.as_os_str(),
+                    name,
+                    EntryKind::File,
+                )
+                .map_err(|_| LocalLocationError::ForeignLocation)
+        })
+    }
+
+    fn abort(mut self: Box<Self>) -> SessionFuture<'static, (), Self::Error> {
+        Box::pin(async move {
+            drop(self.file.take());
+            match fs::remove_file(&self.temporary).await {
+                Ok(()) => Ok(()),
+                Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(source) => Err(LocalLocationError::io(
+                    "clean up temporary output",
+                    &self.temporary,
+                    source,
+                )),
+            }
+        })
+    }
+}
+
+impl Drop for LocalPendingWrite {
+    fn drop(&mut self) {
+        // Removing a successfully published path is a harmless NotFound. Keeping
+        // this unconditional also covers failures after the file handle was taken
+        // for flushing or conflict checks.
+        let _ = std::fs::remove_file(&self.temporary);
+    }
 }
 
 fn entry_kind(file_type: &std::fs::FileType) -> EntryKind {
@@ -134,6 +378,8 @@ pub enum LocalLocationError {
     },
     ForeignEntry,
     ForeignLocation,
+    InvalidName(OsString),
+    Conflict(PathBuf),
 }
 
 impl LocalLocationError {
@@ -162,6 +408,12 @@ impl fmt::Display for LocalLocationError {
             Self::ForeignLocation => {
                 formatter.write_str("location does not belong to the local provider")
             }
+            Self::InvalidName(name) => {
+                write!(formatter, "invalid local entry name {:?}", name)
+            }
+            Self::Conflict(path) => {
+                write!(formatter, "local entry already exists: {}", path.display())
+            }
         }
     }
 }
@@ -170,7 +422,10 @@ impl Error for LocalLocationError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
-            Self::ForeignEntry | Self::ForeignLocation => None,
+            Self::ForeignEntry
+            | Self::ForeignLocation
+            | Self::InvalidName(_)
+            | Self::Conflict(_) => None,
         }
     }
 }

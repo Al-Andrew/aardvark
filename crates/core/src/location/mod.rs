@@ -9,10 +9,29 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
+use tokio::io::{AsyncRead, AsyncWrite};
 
 pub mod local;
 
 pub type SessionFuture<'a, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
+pub type EntryReader = Pin<Box<dyn AsyncRead + Send>>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExistingEntryPolicy {
+    Fail,
+    Replace,
+}
+
+pub trait PendingWrite: Send {
+    type Error: Error + Send + Sync + 'static;
+
+    fn writer(&mut self) -> Pin<&mut (dyn AsyncWrite + Send)>;
+    fn commit(
+        self: Box<Self>,
+        existing: ExistingEntryPolicy,
+    ) -> SessionFuture<'static, Entry, Self::Error>;
+    fn abort(self: Box<Self>) -> SessionFuture<'static, (), Self::Error>;
+}
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub struct ProviderId {
@@ -262,7 +281,7 @@ pub struct EntryMetadata {
 }
 
 impl EntryMetadata {
-    pub(super) fn new(kind: EntryKind, len: u64) -> Self {
+    pub fn new(kind: EntryKind, len: u64) -> Self {
         Self { kind, len }
     }
 
@@ -339,4 +358,17 @@ pub trait LocationSession {
     fn capabilities(&self) -> Capabilities;
     fn list(&self) -> SessionFuture<'_, Vec<Entry>, Self::Error>;
     fn inspect<'a>(&'a self, entry: &'a EntryId) -> SessionFuture<'a, EntryMetadata, Self::Error>;
+    fn open_read<'a>(&'a self, entry: &'a EntryId) -> SessionFuture<'a, EntryReader, Self::Error>;
+    fn begin_write<'a>(
+        &'a self,
+        name: &'a OsStr,
+    ) -> SessionFuture<'a, Box<dyn PendingWrite<Error = Self::Error>>, Self::Error>;
+    fn create_directory<'a>(&'a self, name: &'a OsStr) -> SessionFuture<'a, Entry, Self::Error>;
+    fn rename<'a>(
+        &'a self,
+        entry: &'a EntryId,
+        new_name: &'a OsStr,
+        existing: ExistingEntryPolicy,
+    ) -> SessionFuture<'a, Entry, Self::Error>;
+    fn delete<'a>(&'a self, entry: &'a EntryId) -> SessionFuture<'a, (), Self::Error>;
 }
