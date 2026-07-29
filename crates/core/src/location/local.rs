@@ -8,8 +8,8 @@ use std::{
 use tokio::fs;
 
 use super::{
-    Capabilities, Entry, EntryId, EntryKind, EntryMetadata, LocationId, LocationSession,
-    SessionFuture,
+    Capabilities, Entry, EntryId, EntryKind, EntryMetadata, IdentityFactory, LocationId,
+    LocationSession, SessionFuture,
 };
 
 #[derive(Clone, Debug)]
@@ -21,7 +21,7 @@ pub struct LocalLocation {
 impl LocalLocation {
     pub fn new(root: impl AsRef<Path>) -> io::Result<Self> {
         let root = std::path::absolute(root)?;
-        let identity = LocationId::local(root.clone());
+        let identity = IdentityFactory::local().location_from_native(root.as_os_str());
         Ok(Self { root, identity })
     }
 
@@ -63,11 +63,16 @@ impl LocationSession for LocalLocation {
                 let file_type = entry.file_type().await.map_err(|source| {
                     LocalLocationError::io("inspect while listing", &native_path, source)
                 })?;
-                entries.push(Entry::new(
-                    EntryId::local(self.identity.clone(), native_path),
-                    entry.file_name(),
-                    entry_kind(&file_type),
-                ));
+                entries.push(
+                    IdentityFactory::local()
+                        .entry_from_native(
+                            &self.identity,
+                            native_path.as_os_str(),
+                            entry.file_name(),
+                            entry_kind(&file_type),
+                        )
+                        .expect("local identity factory owns the local location"),
+                );
             }
 
             Ok(entries)
@@ -80,9 +85,10 @@ impl LocationSession for LocalLocation {
                 return Err(LocalLocationError::ForeignEntry);
             }
 
-            let metadata = fs::symlink_metadata(&entry.native_path)
+            let native_path = PathBuf::from(entry.native_key());
+            let metadata = fs::symlink_metadata(&native_path)
                 .await
-                .map_err(|source| LocalLocationError::io("inspect", &entry.native_path, source))?;
+                .map_err(|source| LocalLocationError::io("inspect", &native_path, source))?;
             Ok(EntryMetadata::new(
                 entry_kind(&metadata.file_type()),
                 metadata.len(),

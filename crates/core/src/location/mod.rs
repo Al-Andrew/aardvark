@@ -3,8 +3,11 @@ use std::{
     ffi::{OsStr, OsString},
     fmt,
     future::Future,
-    path::PathBuf,
     pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 pub mod local;
@@ -12,11 +15,42 @@ pub mod local;
 pub type SessionFuture<'a, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
 
 #[derive(Clone, Eq, Hash, PartialEq)]
-pub struct LocationId(PathBuf);
+pub struct ProviderId {
+    name: Arc<str>,
+    namespace: u64,
+}
+
+impl ProviderId {
+    pub fn as_str(&self) -> &str {
+        &self.name
+    }
+}
+
+impl fmt::Debug for ProviderId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("ProviderId")
+            .field(&self.name)
+            .finish()
+    }
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+enum OpaqueKey {
+    Bytes(Vec<u8>),
+    #[cfg(windows)]
+    WindowsWide(Vec<u16>),
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub struct LocationId {
+    provider: ProviderId,
+    key: OpaqueKey,
+}
 
 impl LocationId {
-    pub(super) fn local(path: PathBuf) -> Self {
-        Self(path)
+    pub fn provider(&self) -> &ProviderId {
+        &self.provider
     }
 }
 
@@ -29,21 +63,166 @@ impl fmt::Debug for LocationId {
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub struct EntryId {
     location: LocationId,
-    native_path: PathBuf,
+    key: OpaqueKey,
 }
 
 impl EntryId {
-    pub(super) fn local(location: LocationId, native_path: PathBuf) -> Self {
-        Self {
-            location,
-            native_path,
-        }
+    pub fn location(&self) -> &LocationId {
+        &self.location
+    }
+
+    pub(super) fn native_key(&self) -> OsString {
+        native_os_string(&self.key)
     }
 }
 
 impl fmt::Debug for EntryId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_tuple("EntryId").field(&"..").finish()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum IdentityError {
+    EmptyProvider,
+    ForeignLocation,
+}
+
+impl fmt::Display for IdentityError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyProvider => formatter.write_str("provider identity cannot be empty"),
+            Self::ForeignLocation => {
+                formatter.write_str("location identity belongs to a different provider")
+            }
+        }
+    }
+}
+
+impl Error for IdentityError {}
+
+#[derive(Clone, Debug)]
+pub struct IdentityFactory {
+    provider: ProviderId,
+}
+
+impl IdentityFactory {
+    pub fn new(provider: impl Into<String>) -> Result<Self, IdentityError> {
+        static NEXT_NAMESPACE: AtomicU64 = AtomicU64::new(1);
+
+        let provider = provider.into();
+        if provider.is_empty() {
+            return Err(IdentityError::EmptyProvider);
+        }
+        Ok(Self {
+            provider: ProviderId {
+                name: Arc::from(provider),
+                namespace: NEXT_NAMESPACE.fetch_add(1, Ordering::Relaxed),
+            },
+        })
+    }
+
+    pub fn provider(&self) -> &ProviderId {
+        &self.provider
+    }
+
+    pub fn location_from_bytes(&self, key: impl Into<Vec<u8>>) -> LocationId {
+        self.location(OpaqueKey::Bytes(key.into()))
+    }
+
+    pub fn location_from_native(&self, key: &OsStr) -> LocationId {
+        self.location(native_key(key))
+    }
+
+    pub fn entry_from_bytes(
+        &self,
+        location: &LocationId,
+        key: impl Into<Vec<u8>>,
+        name: OsString,
+        kind: EntryKind,
+    ) -> Result<Entry, IdentityError> {
+        self.entry(location, OpaqueKey::Bytes(key.into()), name, kind)
+    }
+
+    pub fn entry_from_native(
+        &self,
+        location: &LocationId,
+        key: &OsStr,
+        name: OsString,
+        kind: EntryKind,
+    ) -> Result<Entry, IdentityError> {
+        self.entry(location, native_key(key), name, kind)
+    }
+
+    fn location(&self, key: OpaqueKey) -> LocationId {
+        LocationId {
+            provider: self.provider.clone(),
+            key,
+        }
+    }
+
+    fn entry(
+        &self,
+        location: &LocationId,
+        key: OpaqueKey,
+        name: OsString,
+        kind: EntryKind,
+    ) -> Result<Entry, IdentityError> {
+        if location.provider != self.provider {
+            return Err(IdentityError::ForeignLocation);
+        }
+        Ok(Entry {
+            id: EntryId {
+                location: location.clone(),
+                key,
+            },
+            name,
+            kind,
+        })
+    }
+
+    pub(super) fn local() -> Self {
+        Self {
+            provider: ProviderId {
+                name: Arc::from("local"),
+                namespace: 0,
+            },
+        }
+    }
+}
+
+#[cfg(unix)]
+fn native_key(value: &OsStr) -> OpaqueKey {
+    use std::os::unix::ffi::OsStrExt;
+
+    OpaqueKey::Bytes(value.as_bytes().to_vec())
+}
+
+#[cfg(windows)]
+fn native_key(value: &OsStr) -> OpaqueKey {
+    use std::os::windows::ffi::OsStrExt;
+
+    OpaqueKey::WindowsWide(value.encode_wide().collect())
+}
+
+#[cfg(unix)]
+fn native_os_string(key: &OpaqueKey) -> OsString {
+    use std::os::unix::ffi::OsStringExt;
+
+    match key {
+        OpaqueKey::Bytes(bytes) => OsString::from_vec(bytes.clone()),
+    }
+}
+
+#[cfg(windows)]
+fn native_os_string(key: &OpaqueKey) -> OsString {
+    use std::os::windows::ffi::OsStringExt;
+
+    match key {
+        OpaqueKey::WindowsWide(wide) => OsString::from_wide(wide),
+        OpaqueKey::Bytes(_) => {
+            unreachable!("byte identity used by a Windows local provider")
+        }
     }
 }
 
@@ -63,10 +242,6 @@ pub struct Entry {
 }
 
 impl Entry {
-    pub(super) fn new(id: EntryId, name: OsString, kind: EntryKind) -> Self {
-        Self { id, name, kind }
-    }
-
     pub fn id(&self) -> &EntryId {
         &self.id
     }
