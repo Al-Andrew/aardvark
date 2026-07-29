@@ -441,7 +441,7 @@ impl Default for RawTheme {
     }
 }
 
-const DEFAULT_BINDINGS: [(&str, &str); 13] = [
+const DEFAULT_BINDINGS: [(&str, &str); 19] = [
     ("tab", "panel.focus-other"),
     ("up", "panel.cursor-up"),
     ("down", "panel.cursor-down"),
@@ -454,7 +454,13 @@ const DEFAULT_BINDINGS: [(&str, &str); 13] = [
     ("k", "panel.sort-by-kind"),
     ("r", "panel.reverse-sort"),
     ("ctrl+f", "panel.clear-filter"),
-    ("q", "app.quit"),
+    ("alt+s", "shell.focus"),
+    ("alt+c", "shell.toggle-collapsed"),
+    ("alt+m", "shell.toggle-maximized"),
+    ("ctrl+shift+up", "shell.grow"),
+    ("ctrl+shift+down", "shell.shrink"),
+    ("alt+d", "shell.sync-to-panel"),
+    ("alt+q", "app.quit"),
 ];
 
 #[cfg(test)]
@@ -540,6 +546,30 @@ mod tests {
                 .translate(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
             Some(InputAction::Command(Command::CursorUp))
         );
+    }
+
+    #[test]
+    fn default_shell_commands_use_terminal_representable_keys() {
+        use crate::input::InputAction;
+        use aardvark_core::application::Command;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let config = Config::default();
+
+        for (key, command) in [
+            ('s', Command::FocusShell),
+            ('c', Command::ToggleShellCollapsed),
+            ('m', Command::ToggleShellMaximized),
+            ('d', Command::SyncShellToPanel),
+            ('q', Command::Quit),
+        ] {
+            assert_eq!(
+                config
+                    .keymap
+                    .translate(KeyEvent::new(KeyCode::Char(key), KeyModifiers::ALT)),
+                Some(InputAction::Command(command))
+            );
+        }
     }
 
     #[test]

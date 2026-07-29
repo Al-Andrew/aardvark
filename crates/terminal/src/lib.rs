@@ -10,13 +10,16 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded, select, tick};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, PtySystem};
 
-pub const MAX_INPUT_CHUNK_BYTES: usize = 64 * 1024;
+pub mod input;
+pub mod state;
+
+pub const MAX_INPUT_CHUNK_BYTES: usize = 16 * 1024;
 pub const MAX_QUEUED_INPUT_BYTES: usize = 256 * 1024;
 const INPUT_QUEUE_CHUNKS: usize = 64;
 const CONTROL_QUEUE_CAPACITY: usize = 16;
@@ -39,6 +42,20 @@ impl Default for ShellConfig {
             environment: BTreeMap::new(),
             initial_directory: None,
         }
+    }
+}
+
+impl ShellConfig {
+    /// Return a fresh shell configuration which starts directly in `directory`.
+    ///
+    /// This is the safe synchronization operation: callers restart/open a shell
+    /// from this configuration instead of injecting a `cd` command into an
+    /// unknown foreground process. The native path is retained without text
+    /// conversion and is validated by [`PtyTerminalSession::spawn`].
+    pub fn for_initial_directory(&self, directory: impl Into<PathBuf>) -> Self {
+        let mut synchronized = self.clone();
+        synchronized.initial_directory = Some(directory.into());
+        synchronized
     }
 }
 
@@ -171,6 +188,16 @@ pub trait TerminalSession {
     fn poll_event(&mut self) -> Result<Option<SessionEvent>, Self::Error>;
     fn resize(&self, size: TerminalSize) -> Result<(), Self::Error>;
     fn shutdown(&mut self) -> Result<(), Self::Error>;
+    fn shutdown_timeout(&mut self, _timeout: Duration) -> Result<ShutdownStatus, Self::Error> {
+        self.shutdown()?;
+        Ok(ShutdownStatus::Complete)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShutdownStatus {
+    Complete,
+    TimedOut,
 }
 
 pub struct PtyTerminalSession {
@@ -179,6 +206,7 @@ pub struct PtyTerminalSession {
     event_receiver: Receiver<LifecycleEvent>,
     input_budget: Arc<InputBudget>,
     draining: Arc<AtomicBool>,
+    completion: Receiver<()>,
 }
 
 impl PtyTerminalSession {
@@ -200,6 +228,7 @@ impl PtyTerminalSession {
         let (control_sender, control_receiver) = bounded(CONTROL_QUEUE_CAPACITY);
         let (event_sender, event_receiver) = bounded(EVENT_QUEUE_CAPACITY);
         let (startup_sender, startup_receiver) = bounded(1);
+        let (completion_sender, completion) = bounded(1);
         let input_budget = Arc::new(InputBudget::default());
         let draining = Arc::new(AtomicBool::new(false));
         let lifecycle_config = config.clone();
@@ -217,6 +246,7 @@ impl PtyTerminalSession {
                     startup_sender,
                     lifecycle_draining,
                 );
+                let _ = completion_sender.send(());
             })
             .map_err(|source| {
                 SessionError::startup("start shell lifecycle worker", &config, source)
@@ -232,6 +262,7 @@ impl PtyTerminalSession {
             event_receiver,
             input_budget,
             draining,
+            completion,
         })
     }
 }
@@ -296,6 +327,20 @@ impl TerminalSession for PtyTerminalSession {
         self.input_sender.take();
         self.control_sender.take();
         Ok(())
+    }
+
+    fn shutdown_timeout(&mut self, timeout: Duration) -> Result<ShutdownStatus, SessionError> {
+        self.shutdown()?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.completion.try_recv() {
+                Ok(()) | Err(TryRecvError::Disconnected) => return Ok(ShutdownStatus::Complete),
+                Err(TryRecvError::Empty) if Instant::now() >= deadline => {
+                    return Ok(ShutdownStatus::TimedOut);
+                }
+                Err(TryRecvError::Empty) => thread::sleep(Duration::from_millis(1)),
+            }
+        }
     }
 }
 
@@ -569,7 +614,7 @@ fn run_lifecycle(
             signal: None,
         }))
     };
-    let _ = events.send(event);
+    let _ = events.try_send(event);
 }
 
 fn clean_up_failed_start(
@@ -1265,7 +1310,7 @@ mod tests {
         );
         session.try_send_input(&chunk).unwrap();
         wait_for_write.recv_timeout(Duration::from_secs(1)).unwrap();
-        for _ in 1..4 {
+        for _ in 1..(MAX_QUEUED_INPUT_BYTES / MAX_INPUT_CHUNK_BYTES) {
             session.try_send_input(&chunk).unwrap();
         }
         assert_eq!(

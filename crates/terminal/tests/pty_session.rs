@@ -8,7 +8,8 @@ use std::{
 };
 
 use aardvark_terminal::{
-    InputError, PtyTerminalSession, SessionEvent, ShellConfig, TerminalSession, TerminalSize,
+    InputError, MAX_INPUT_CHUNK_BYTES, PtyTerminalSession, SessionEvent, ShellConfig,
+    TerminalSession, TerminalSize,
 };
 
 fn collect_until_exit(
@@ -85,15 +86,15 @@ fn input_backpressure_is_bounded_and_reported_without_waiting() {
         ..ShellConfig::default()
     };
     let mut session = PtyTerminalSession::spawn(config, TerminalSize::new(80, 24)).unwrap();
-    let oversized_paste = vec![b'x'; 64 * 1024 + 1];
+    let oversized_paste = vec![b'x'; MAX_INPUT_CHUNK_BYTES + 1];
 
     let result = session.try_send_input(&oversized_paste);
 
     assert_eq!(
         result,
         Err(InputError::ChunkTooLarge {
-            bytes: 64 * 1024 + 1,
-            maximum: 64 * 1024,
+            bytes: MAX_INPUT_CHUNK_BYTES + 1,
+            maximum: MAX_INPUT_CHUNK_BYTES,
         })
     );
     session.shutdown().unwrap();

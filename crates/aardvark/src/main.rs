@@ -5,16 +5,30 @@ use std::{
     time::Duration,
 };
 
-use aardvark::{execute_local_navigation, load_local_snapshot};
-use aardvark_core::application::{ApplicationState, Effect, Event, NavigationToken};
+use aardvark::{
+    execute_local_navigation, load_local_snapshot,
+    shell::{DisabledClipboard, ShellComposition},
+};
+use aardvark_core::{
+    application::{ApplicationState, Effect, Event, NavigationToken},
+    location::local::LocalLocation,
+};
+use aardvark_terminal::{
+    PtyTerminalSession, ShellConfig, ShutdownStatus, TerminalSession, TerminalSize,
+    state::{GridSize, TerminalState, TerminalStateEngine},
+};
 use aardvark_tui::{
     config::{Config, PlatformConfigPaths},
-    input::InputDispatch,
+    input::{InputDispatch, ShellViewport},
     render,
 };
 use crossterm::{
-    cursor::{Hide, Show},
-    event, execute,
+    cursor::{Hide, SetCursorStyle, Show},
+    event::{
+        self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+        EnableFocusChange, EnableMouseCapture,
+    },
+    execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use ratatui::{Terminal, backend::CrosstermBackend};
@@ -59,32 +73,96 @@ fn smoke_test() -> AppResult<()> {
 }
 
 async fn run_interactive() -> AppResult<()> {
-    let config = Config::load_platform(&PlatformConfigPaths)?;
+    let mut config = Config::load_platform(&PlatformConfigPaths)?;
     let current_directory = std::env::current_dir()?;
     let initial = load_local_snapshot(&current_directory).await?;
     let mut application = ApplicationState::new(initial.clone(), initial);
     let (_terminal_guard, mut terminal) = enter_terminal()?;
+    let area = terminal.size()?;
+    let (columns, rows) = render::shell_grid_size(area.into(), &application).unwrap_or((80, 24));
+    let mut shell_config = config.shell.clone();
+    if shell_config.initial_directory.is_none() {
+        shell_config.initial_directory = Some(current_directory);
+    }
+    let shell_session =
+        PtyTerminalSession::spawn(shell_config.clone(), TerminalSize::new(columns, rows))?;
+    let shell_state = TerminalStateEngine::new(GridSize::new(columns, rows));
+    let mut shell = ShellComposition::new(shell_session, shell_state, DisabledClipboard);
+    let mut shell_size = (columns, rows);
     let (completion_sender, mut completion_receiver) = mpsc::unbounded_channel();
     let mut navigation_tasks = HashMap::new();
     let mut frame_tick = time::interval(Duration::from_millis(33));
     frame_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
     loop {
+        shell.tick()?;
+        resize_shell(&terminal, &application, &mut shell, &mut shell_size)?;
+        let shell_snapshot = shell.snapshot();
         terminal.draw(|frame| {
-            render::render(frame, &application, &config.theme, &config.behavior);
+            render::render_with_shell_status(
+                frame,
+                &application,
+                Some(&shell_snapshot),
+                shell.status(),
+                &config.theme,
+                &config.behavior,
+            );
         })?;
+        apply_cursor_style(&shell_snapshot)?;
 
-        if event::poll(Duration::ZERO)?
-            && let event::Event::Key(key) = event::read()?
-        {
-            match config.keymap.dispatch(&mut application, key) {
+        if event::poll(Duration::ZERO)? {
+            let area = terminal.size()?;
+            let viewport = render::shell_area(area.into(), &application).and_then(|area| {
+                let width = area.width.saturating_sub(2);
+                let height = area.height.saturating_sub(2);
+                (width > 0 && height > 0).then_some(ShellViewport {
+                    x: area.x.saturating_add(1),
+                    y: area.y.saturating_add(1),
+                    width,
+                    height,
+                })
+            });
+            match config
+                .keymap
+                .route(&mut application, event::read()?, &shell_snapshot, viewport)
+            {
                 InputDispatch::Ignored => {}
                 InputDispatch::Quit => {
                     abort_all(&mut navigation_tasks);
+                    if shell
+                        .session_mut()
+                        .shutdown_timeout(Duration::from_millis(500))?
+                        == ShutdownStatus::TimedOut
+                    {
+                        eprintln!(
+                            "aardvark: shell cleanup exceeded 500 ms and continues in the lifecycle worker"
+                        );
+                    }
                     return Ok(());
                 }
                 InputDispatch::Effects(effects) => {
-                    start_effects(effects, &completion_sender, &mut navigation_tasks);
+                    start_effects(
+                        effects,
+                        &completion_sender,
+                        &mut navigation_tasks,
+                        &mut shell,
+                        &shell_config,
+                        shell_size,
+                    )?;
+                }
+                InputDispatch::EffectsAndShellInput(effects, bytes) => {
+                    shell.queue_input(&bytes);
+                    start_effects(
+                        effects,
+                        &completion_sender,
+                        &mut navigation_tasks,
+                        &mut shell,
+                        &shell_config,
+                        shell_size,
+                    )?;
+                }
+                InputDispatch::ShellInput(bytes) => {
+                    shell.queue_input(&bytes);
                 }
             }
         }
@@ -109,7 +187,10 @@ fn start_effects(
     effects: Vec<Effect>,
     completion_sender: &mpsc::UnboundedSender<Event>,
     navigation_tasks: &mut HashMap<NavigationToken, JoinHandle<()>>,
-) {
+    shell: &mut ShellComposition<PtyTerminalSession, TerminalStateEngine, DisabledClipboard>,
+    shell_config: &ShellConfig,
+    shell_size: (u16, u16),
+) -> AppResult<()> {
     for effect in effects {
         match effect {
             Effect::CancelNavigation { token, .. } => {
@@ -128,8 +209,55 @@ fn start_effects(
                     previous.abort();
                 }
             }
+            Effect::SyncShellToPanel { location, .. } => {
+                let location = LocalLocation::from_identity(&location)?;
+                let synchronized =
+                    shell_config.for_initial_directory(location.root().to_path_buf());
+                match PtyTerminalSession::spawn(
+                    synchronized,
+                    TerminalSize::new(shell_size.0, shell_size.1),
+                ) {
+                    Ok(session) => {
+                        let shutdown = shell
+                            .session_mut()
+                            .shutdown_timeout(Duration::from_millis(250))?;
+                        shell.replace_session(
+                            session,
+                            TerminalStateEngine::new(GridSize::new(shell_size.0, shell_size.1)),
+                        );
+                        if shutdown == ShutdownStatus::TimedOut {
+                            shell.set_status(
+                                "Opened synchronized shell; previous shell cleanup continues in the lifecycle worker",
+                            );
+                        } else {
+                            shell.set_status("Opened a new shell in the active panel directory");
+                        }
+                    }
+                    Err(error) => shell.set_status(format!(
+                        "Could not open a shell in the active panel directory: {error}"
+                    )),
+                }
+            }
         }
     }
+    Ok(())
+}
+
+fn resize_shell(
+    terminal: &CrosstermTerminal,
+    application: &ApplicationState,
+    shell: &mut ShellComposition<PtyTerminalSession, TerminalStateEngine, DisabledClipboard>,
+    current: &mut (u16, u16),
+) -> AppResult<()> {
+    let Some(size) = render::shell_grid_size(terminal.size()?.into(), application) else {
+        return Ok(());
+    };
+    if *current != size {
+        shell.session().resize(TerminalSize::new(size.0, size.1))?;
+        shell.terminal_mut().resize(GridSize::new(size.0, size.1));
+        *current = size;
+    }
+    Ok(())
 }
 
 fn abort_all(tasks: &mut HashMap<NavigationToken, JoinHandle<()>>) {
@@ -140,10 +268,32 @@ fn abort_all(tasks: &mut HashMap<NavigationToken, JoinHandle<()>>) {
 
 type CrosstermTerminal = Terminal<CrosstermBackend<io::Stdout>>;
 
+fn apply_cursor_style(snapshot: &aardvark_terminal::state::GridSnapshot) -> io::Result<()> {
+    use aardvark_terminal::state::CursorShape;
+
+    let style = match (snapshot.cursor.shape, snapshot.cursor.blinking) {
+        (CursorShape::Underline, true) => SetCursorStyle::BlinkingUnderScore,
+        (CursorShape::Underline, false) => SetCursorStyle::SteadyUnderScore,
+        (CursorShape::Bar, true) => SetCursorStyle::BlinkingBar,
+        (CursorShape::Bar, false) => SetCursorStyle::SteadyBar,
+        (CursorShape::Block | CursorShape::HollowBlock, true) => SetCursorStyle::BlinkingBlock,
+        (CursorShape::Block | CursorShape::HollowBlock, false) => SetCursorStyle::SteadyBlock,
+        (CursorShape::Hidden, _) => return execute!(io::stdout(), Hide),
+    };
+    execute!(io::stdout(), style)
+}
+
 fn enter_terminal() -> io::Result<(TerminalGuard, CrosstermTerminal)> {
     enable_raw_mode()?;
     let mut output = io::stdout();
-    if let Err(error) = execute!(output, EnterAlternateScreen, Hide) {
+    if let Err(error) = execute!(
+        output,
+        EnterAlternateScreen,
+        Hide,
+        EnableMouseCapture,
+        EnableFocusChange,
+        EnableBracketedPaste
+    ) {
         let _ = disable_raw_mode();
         return Err(error);
     }
@@ -156,7 +306,14 @@ struct TerminalGuard;
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        let _ = execute!(io::stdout(), Show, LeaveAlternateScreen);
+        let _ = execute!(
+            io::stdout(),
+            DisableBracketedPaste,
+            DisableFocusChange,
+            DisableMouseCapture,
+            Show,
+            LeaveAlternateScreen
+        );
         let _ = disable_raw_mode();
     }
 }

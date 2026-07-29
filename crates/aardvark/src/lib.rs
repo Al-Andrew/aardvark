@@ -8,6 +8,8 @@ use aardvark_core::{
     location::{LocationSession, local::LocalLocation},
 };
 
+pub mod shell;
+
 pub async fn load_local_snapshot(
     path: impl AsRef<Path>,
 ) -> Result<LocationSnapshot, NavigationFailure> {

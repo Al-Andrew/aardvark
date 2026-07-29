@@ -83,6 +83,12 @@ command_names! {
     ReverseSort => "panel.reverse-sort",
     SetFilter => "panel.set-filter",
     ClearFilter => "panel.clear-filter",
+    FocusShell => "shell.focus",
+    ToggleShellCollapsed => "shell.toggle-collapsed",
+    ToggleShellMaximized => "shell.toggle-maximized",
+    GrowShell => "shell.grow",
+    ShrinkShell => "shell.shrink",
+    SyncShellToPanel => "shell.sync-to-panel",
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -112,6 +118,12 @@ pub enum Command {
     ReverseSort,
     SetFilter(String),
     ClearFilter,
+    FocusShell,
+    ToggleShellCollapsed,
+    ToggleShellMaximized,
+    GrowShell,
+    ShrinkShell,
+    SyncShellToPanel,
 }
 
 impl Command {
@@ -131,6 +143,12 @@ impl Command {
             Self::ReverseSort => CommandName::ReverseSort,
             Self::SetFilter(_) => CommandName::SetFilter,
             Self::ClearFilter => CommandName::ClearFilter,
+            Self::FocusShell => CommandName::FocusShell,
+            Self::ToggleShellCollapsed => CommandName::ToggleShellCollapsed,
+            Self::ToggleShellMaximized => CommandName::ToggleShellMaximized,
+            Self::GrowShell => CommandName::GrowShell,
+            Self::ShrinkShell => CommandName::ShrinkShell,
+            Self::SyncShellToPanel => CommandName::SyncShellToPanel,
         }
     }
 
@@ -150,6 +168,12 @@ impl Command {
             CommandName::ReverseSort => Ok(Self::ReverseSort),
             CommandName::SetFilter => Err(CommandPayloadError::TextRequired(name)),
             CommandName::ClearFilter => Ok(Self::ClearFilter),
+            CommandName::FocusShell => Ok(Self::FocusShell),
+            CommandName::ToggleShellCollapsed => Ok(Self::ToggleShellCollapsed),
+            CommandName::ToggleShellMaximized => Ok(Self::ToggleShellMaximized),
+            CommandName::GrowShell => Ok(Self::GrowShell),
+            CommandName::ShrinkShell => Ok(Self::ShrinkShell),
+            CommandName::SyncShellToPanel => Ok(Self::SyncShellToPanel),
         }
     }
 
@@ -356,12 +380,16 @@ pub enum Effect {
         token: NavigationToken,
     },
     Navigate(NavigationRequest),
+    SyncShellToPanel {
+        panel: PanelId,
+        location: LocationId,
+    },
 }
 
 impl Effect {
     pub fn navigation_request(&self) -> Option<&NavigationRequest> {
         match self {
-            Self::CancelNavigation { .. } => None,
+            Self::CancelNavigation { .. } | Self::SyncShellToPanel { .. } => None,
             Self::Navigate(request) => Some(request),
         }
     }
@@ -369,8 +397,45 @@ impl Effect {
     pub fn cancellation(&self) -> Option<(PanelId, NavigationToken)> {
         match self {
             Self::CancelNavigation { panel, token } => Some((*panel, *token)),
-            Self::Navigate(_) => None,
+            Self::Navigate(_) | Self::SyncShellToPanel { .. } => None,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FocusTarget {
+    Panel,
+    Shell,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ShellPaneState {
+    collapsed: bool,
+    maximized: bool,
+    preferred_rows: u16,
+}
+
+impl Default for ShellPaneState {
+    fn default() -> Self {
+        Self {
+            collapsed: false,
+            maximized: false,
+            preferred_rows: 10,
+        }
+    }
+}
+
+impl ShellPaneState {
+    pub const fn collapsed(&self) -> bool {
+        self.collapsed
+    }
+
+    pub const fn maximized(&self) -> bool {
+        self.maximized
+    }
+
+    pub const fn preferred_rows(&self) -> u16 {
+        self.preferred_rows
     }
 }
 
@@ -595,6 +660,8 @@ pub struct ApplicationState {
     panels: [PanelModel; 2],
     active_panel: PanelId,
     next_request_id: u64,
+    focus: FocusTarget,
+    shell: ShellPaneState,
 }
 
 impl ApplicationState {
@@ -603,6 +670,8 @@ impl ApplicationState {
             panels: [PanelModel::new(left), PanelModel::new(right)],
             active_panel: PanelId::Left,
             next_request_id: 1,
+            focus: FocusTarget::Panel,
+            shell: ShellPaneState::default(),
         }
     }
 
@@ -612,6 +681,14 @@ impl ApplicationState {
 
     pub fn panel(&self, panel: PanelId) -> &PanelModel {
         &self.panels[panel.index()]
+    }
+
+    pub const fn focus(&self) -> FocusTarget {
+        self.focus
+    }
+
+    pub const fn shell(&self) -> &ShellPaneState {
+        &self.shell
     }
 
     pub fn handle_event(&mut self, event: Event) -> Vec<Effect> {
@@ -669,6 +746,45 @@ impl ApplicationState {
             Command::ClearFilter => {
                 self.active_panel_mut().set_filter(None);
                 Vec::new()
+            }
+            Command::FocusShell => {
+                if self.shell.collapsed {
+                    self.shell.collapsed = false;
+                }
+                self.focus = match self.focus {
+                    FocusTarget::Panel => FocusTarget::Shell,
+                    FocusTarget::Shell => FocusTarget::Panel,
+                };
+                Vec::new()
+            }
+            Command::ToggleShellCollapsed => {
+                self.shell.collapsed = !self.shell.collapsed;
+                self.shell.maximized = false;
+                if self.shell.collapsed {
+                    self.focus = FocusTarget::Panel;
+                }
+                Vec::new()
+            }
+            Command::ToggleShellMaximized => {
+                self.shell.collapsed = false;
+                self.shell.maximized = !self.shell.maximized;
+                self.focus = FocusTarget::Shell;
+                Vec::new()
+            }
+            Command::GrowShell => {
+                self.shell.preferred_rows = self.shell.preferred_rows.saturating_add(2).min(200);
+                Vec::new()
+            }
+            Command::ShrinkShell => {
+                self.shell.preferred_rows = self.shell.preferred_rows.saturating_sub(2).max(3);
+                Vec::new()
+            }
+            Command::SyncShellToPanel => {
+                let panel = self.active_panel;
+                vec![Effect::SyncShellToPanel {
+                    panel,
+                    location: self.panel(panel).location.id().clone(),
+                }]
             }
         }
     }

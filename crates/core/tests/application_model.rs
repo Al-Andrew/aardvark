@@ -40,6 +40,43 @@ fn visible_names(application: &ApplicationState, panel: PanelId) -> Vec<&OsStr> 
 }
 
 #[test]
+fn shell_layout_commands_preserve_panel_state_and_explicitly_request_directory_sync() {
+    let mut application = ApplicationState::new(
+        snapshot(
+            "left",
+            &[("one", EntryKind::File), ("two", EntryKind::File)],
+        ),
+        snapshot("right", &[]),
+    );
+    application.handle_event(command(CommandName::CursorDown));
+    application.handle_event(command(CommandName::FocusShell));
+    application.handle_event(command(CommandName::GrowShell));
+    let grown_height = application.shell().preferred_rows();
+    application.handle_event(command(CommandName::ToggleShellMaximized));
+    application.handle_event(command(CommandName::ToggleShellCollapsed));
+
+    assert!(application.shell().collapsed());
+    assert_eq!(
+        application.focus(),
+        aardvark_core::application::FocusTarget::Panel
+    );
+    assert_eq!(application.panel(PanelId::Left).cursor_index(), Some(1));
+
+    application.handle_event(command(CommandName::ToggleShellCollapsed));
+    assert_eq!(application.shell().preferred_rows(), grown_height);
+    assert!(!application.shell().maximized());
+
+    let effects = application.handle_event(command(CommandName::SyncShellToPanel));
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::SyncShellToPanel {
+            panel: PanelId::Left,
+            ..
+        }]
+    ));
+}
+
+#[test]
 fn panels_are_driven_independently_through_application_events() {
     let left = snapshot(
         "left",
@@ -116,6 +153,12 @@ fn commands_have_stable_unique_names_and_can_be_looked_up() {
         "panel.reverse-sort",
         "panel.set-filter",
         "panel.clear-filter",
+        "shell.focus",
+        "shell.toggle-collapsed",
+        "shell.toggle-maximized",
+        "shell.grow",
+        "shell.shrink",
+        "shell.sync-to-panel",
     ];
 
     assert_eq!(CommandName::ALL.map(CommandName::as_str), expected);

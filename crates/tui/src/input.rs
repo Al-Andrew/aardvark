@@ -1,7 +1,19 @@
 use std::{collections::HashMap, error::Error, fmt, str::FromStr};
 
-use aardvark_core::application::{ApplicationState, Command, CommandName, Effect, Event};
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use aardvark_core::application::{
+    ApplicationState, Command, CommandName, Effect, Event, FocusTarget,
+};
+use aardvark_terminal::{
+    input::{
+        Key as TerminalKey, Modifiers as TerminalModifiers, MouseButton as TerminalMouseButton,
+        MouseKind as TerminalMouseKind, encode_key, encode_mouse, encode_paste,
+    },
+    state::GridSnapshot,
+};
+use crossterm::event::{
+    Event as TerminalEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton,
+    MouseEventKind,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum InputAction {
@@ -13,6 +25,8 @@ pub enum InputDispatch {
     Ignored,
     Quit,
     Effects(Vec<Effect>),
+    EffectsAndShellInput(Vec<Effect>, Vec<u8>),
+    ShellInput(Vec<u8>),
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -174,6 +188,7 @@ impl Error for KeyParseError {}
 #[derive(Clone, Debug)]
 pub struct Keymap {
     bindings: HashMap<KeyStroke, InputAction>,
+    pressed_mouse: Option<TerminalMouseButton>,
 }
 
 impl Keymap {
@@ -219,6 +234,7 @@ impl Keymap {
         }
         Ok(Self {
             bindings: translated,
+            pressed_mouse: None,
         })
     }
 
@@ -236,10 +252,199 @@ impl Keymap {
         }
     }
 
+    pub fn route(
+        &mut self,
+        application: &mut ApplicationState,
+        event: TerminalEvent,
+        terminal: &GridSnapshot,
+        shell_viewport: Option<ShellViewport>,
+    ) -> InputDispatch {
+        if let TerminalEvent::Key(key) = event {
+            if let Some(InputAction::Command(command)) = self.translate(key)
+                && (application.focus() == FocusTarget::Panel || is_global_command(&command))
+            {
+                let previous_focus = application.focus();
+                let dispatch = dispatch_command(application, command);
+                if terminal.focus_reporting && previous_focus != application.focus() {
+                    let focus = match application.focus() {
+                        FocusTarget::Panel => b"\x1b[O".to_vec(),
+                        FocusTarget::Shell => b"\x1b[I".to_vec(),
+                    };
+                    return match dispatch {
+                        InputDispatch::Effects(effects) => {
+                            InputDispatch::EffectsAndShellInput(effects, focus)
+                        }
+                        other => other,
+                    };
+                }
+                return dispatch;
+            }
+            if application.focus() != FocusTarget::Shell
+                || !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+            {
+                return InputDispatch::Ignored;
+            }
+            let Some(key_code) = terminal_key(key.code) else {
+                return InputDispatch::Ignored;
+            };
+            return bytes_dispatch(encode_key(
+                key_code,
+                TerminalModifiers {
+                    shift: key.modifiers.contains(KeyModifiers::SHIFT),
+                    alt: key.modifiers.contains(KeyModifiers::ALT),
+                    control: key.modifiers.contains(KeyModifiers::CONTROL),
+                },
+                terminal,
+            ));
+        }
+        if application.focus() != FocusTarget::Shell {
+            return InputDispatch::Ignored;
+        }
+        match event {
+            TerminalEvent::Paste(text) => bytes_dispatch(encode_paste(&text, terminal)),
+            TerminalEvent::FocusGained if terminal.focus_reporting => {
+                InputDispatch::ShellInput(b"\x1b[I".to_vec())
+            }
+            TerminalEvent::FocusLost if terminal.focus_reporting => {
+                InputDispatch::ShellInput(b"\x1b[O".to_vec())
+            }
+            TerminalEvent::Mouse(mouse) => {
+                let Some(viewport) = shell_viewport else {
+                    return InputDispatch::Ignored;
+                };
+                let Some((column, row)) = viewport.relative(mouse.column, mouse.row) else {
+                    return InputDispatch::Ignored;
+                };
+                let Some((kind, button)) = terminal_mouse(mouse.kind, &mut self.pressed_mouse)
+                else {
+                    return InputDispatch::Ignored;
+                };
+                bytes_dispatch(encode_mouse(
+                    kind,
+                    button,
+                    TerminalModifiers {
+                        shift: mouse.modifiers.contains(KeyModifiers::SHIFT),
+                        alt: mouse.modifiers.contains(KeyModifiers::ALT),
+                        control: mouse.modifiers.contains(KeyModifiers::CONTROL),
+                    },
+                    column,
+                    row,
+                    terminal,
+                ))
+            }
+            _ => InputDispatch::Ignored,
+        }
+    }
+
     pub fn with_overrides(mut self, overrides: Self) -> Self {
         self.bindings.extend(overrides.bindings);
         self
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ShellViewport {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl ShellViewport {
+    fn relative(self, column: u16, row: u16) -> Option<(u16, u16)> {
+        (column >= self.x
+            && row >= self.y
+            && column < self.x.saturating_add(self.width)
+            && row < self.y.saturating_add(self.height))
+        .then(|| (column - self.x, row - self.y))
+    }
+}
+
+fn dispatch_command(application: &mut ApplicationState, command: Command) -> InputDispatch {
+    if command == Command::Quit {
+        InputDispatch::Quit
+    } else {
+        InputDispatch::Effects(application.handle_event(Event::Command(command)))
+    }
+}
+
+fn is_global_command(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Quit
+            | Command::FocusShell
+            | Command::ToggleShellCollapsed
+            | Command::ToggleShellMaximized
+            | Command::GrowShell
+            | Command::ShrinkShell
+            | Command::SyncShellToPanel
+    )
+}
+
+fn bytes_dispatch(bytes: Vec<u8>) -> InputDispatch {
+    if bytes.is_empty() {
+        InputDispatch::Ignored
+    } else {
+        InputDispatch::ShellInput(bytes)
+    }
+}
+
+fn terminal_key(code: KeyCode) -> Option<TerminalKey> {
+    Some(match code {
+        KeyCode::Char(character) => TerminalKey::Char(character),
+        KeyCode::Enter => TerminalKey::Enter,
+        KeyCode::Tab => TerminalKey::Tab,
+        KeyCode::BackTab => TerminalKey::BackTab,
+        KeyCode::Backspace => TerminalKey::Backspace,
+        KeyCode::Esc => TerminalKey::Escape,
+        KeyCode::Up => TerminalKey::Up,
+        KeyCode::Down => TerminalKey::Down,
+        KeyCode::Left => TerminalKey::Left,
+        KeyCode::Right => TerminalKey::Right,
+        KeyCode::Home => TerminalKey::Home,
+        KeyCode::End => TerminalKey::End,
+        KeyCode::Insert => TerminalKey::Insert,
+        KeyCode::Delete => TerminalKey::Delete,
+        KeyCode::PageUp => TerminalKey::PageUp,
+        KeyCode::PageDown => TerminalKey::PageDown,
+        KeyCode::F(number) => TerminalKey::Function(number),
+        _ => return None,
+    })
+}
+
+fn terminal_mouse(
+    kind: MouseEventKind,
+    pressed: &mut Option<TerminalMouseButton>,
+) -> Option<(TerminalMouseKind, Option<TerminalMouseButton>)> {
+    let map_button = |button| match button {
+        MouseButton::Left => TerminalMouseButton::Left,
+        MouseButton::Middle => TerminalMouseButton::Middle,
+        MouseButton::Right => TerminalMouseButton::Right,
+    };
+    Some(match kind {
+        MouseEventKind::Down(button) => {
+            let button = map_button(button);
+            *pressed = Some(button);
+            (TerminalMouseKind::Press, Some(button))
+        }
+        MouseEventKind::Up(button) => {
+            let button = map_button(button);
+            *pressed = None;
+            (TerminalMouseKind::Release, Some(button))
+        }
+        MouseEventKind::Drag(button) => {
+            let button = map_button(button);
+            *pressed = Some(button);
+            (TerminalMouseKind::Drag, Some(button))
+        }
+        MouseEventKind::Moved => (TerminalMouseKind::Move, *pressed),
+        MouseEventKind::ScrollUp => (TerminalMouseKind::Press, Some(TerminalMouseButton::WheelUp)),
+        MouseEventKind::ScrollDown => (
+            TerminalMouseKind::Press,
+            Some(TerminalMouseButton::WheelDown),
+        ),
+        MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => return None,
+    })
 }
 
 fn action_name(action: &InputAction) -> String {
@@ -325,6 +530,7 @@ mod tests {
     };
 
     use super::*;
+    use aardvark_terminal::state::{GridSize, TerminalState, TerminalStateEngine};
 
     fn snapshot(name: &str, entries: &[(&str, EntryKind)]) -> LocationSnapshot {
         let identities = IdentityFactory::new(format!("fake-{name}")).unwrap();
@@ -428,5 +634,46 @@ mod tests {
         assert_eq!(application.active_panel(), PanelId::Right);
         assert_eq!(application.panel(PanelId::Left).selected_entries().len(), 1);
         assert!(matches!(result, InputDispatch::Effects(effects) if !effects.is_empty()));
+    }
+
+    #[test]
+    fn shell_focus_routes_raw_input_while_global_commands_keep_precedence() {
+        let mut keymap = Keymap::from_bindings([
+            ("ctrl+o", "shell.focus"),
+            ("ctrl+q", "app.quit"),
+            ("down", "panel.cursor-down"),
+        ])
+        .unwrap();
+        let mut application = ApplicationState::new(snapshot("left", &[]), snapshot("right", &[]));
+        let terminal = TerminalStateEngine::new(GridSize::new(20, 4)).snapshot();
+
+        assert!(matches!(
+            keymap.route(
+                &mut application,
+                TerminalEvent::Key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL)),
+                &terminal,
+                None,
+            ),
+            InputDispatch::Effects(_)
+        ));
+        assert_eq!(application.focus(), FocusTarget::Shell);
+        assert_eq!(
+            keymap.route(
+                &mut application,
+                TerminalEvent::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+                &terminal,
+                None,
+            ),
+            InputDispatch::ShellInput(b"\x1b[B".to_vec())
+        );
+        assert_eq!(
+            keymap.route(
+                &mut application,
+                TerminalEvent::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)),
+                &terminal,
+                None,
+            ),
+            InputDispatch::Quit
+        );
     }
 }

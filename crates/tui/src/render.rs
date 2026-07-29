@@ -1,11 +1,12 @@
 use aardvark_core::{
-    application::{ApplicationState, PanelId, PanelModel},
+    application::{ApplicationState, FocusTarget, PanelId, PanelModel},
     location::{Entry, EntryKind},
 };
+use aardvark_terminal::state::{GridSnapshot, TerminalColor};
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
 };
 
@@ -20,58 +21,229 @@ pub fn render(
     theme: &Theme,
     behavior: &Behavior,
 ) {
-    let panels = match layout_policy(frame.area()) {
-        LayoutPolicy::Empty => return,
-        LayoutPolicy::TooSmall => {
-            frame.render_widget(Clear, frame.area());
-            frame.render_widget(
-                Paragraph::new(format!(
-                    "Resize terminal: need at least {MINIMUM_WIDTH}x{MINIMUM_HEIGHT}"
-                ))
+    render_with_shell_status(frame, application, None, None, theme, behavior);
+}
+
+pub fn render_with_shell(
+    frame: &mut Frame<'_>,
+    application: &ApplicationState,
+    terminal: Option<&GridSnapshot>,
+    theme: &Theme,
+    behavior: &Behavior,
+) {
+    render_with_shell_status(frame, application, terminal, None, theme, behavior);
+}
+
+pub fn render_with_shell_status(
+    frame: &mut Frame<'_>,
+    application: &ApplicationState,
+    terminal: Option<&GridSnapshot>,
+    status: Option<&str>,
+    theme: &Theme,
+    behavior: &Behavior,
+) {
+    let layout = view_layout(frame.area(), application);
+    if let Some(message) = layout.message {
+        frame.render_widget(Clear, frame.area());
+        frame.render_widget(
+            Paragraph::new(message)
                 .style(Style::default().fg(theme.foreground).bg(theme.background)),
-                frame.area(),
-            );
-            return;
-        }
-        LayoutPolicy::Panels(panels) => panels,
-    };
-    render_panel(
-        frame,
-        panels[0],
-        application.panel(PanelId::Left),
-        application.active_panel() == PanelId::Left,
-        theme,
-        behavior,
-    );
-    render_panel(
-        frame,
-        panels[1],
-        application.panel(PanelId::Right),
-        application.active_panel() == PanelId::Right,
-        theme,
-        behavior,
-    );
+            frame.area(),
+        );
+        return;
+    }
+    if let Some(panels) = layout.panels {
+        render_panel(
+            frame,
+            panels[0],
+            application.panel(PanelId::Left),
+            application.focus() == FocusTarget::Panel
+                && application.active_panel() == PanelId::Left,
+            theme,
+            behavior,
+        );
+        render_panel(
+            frame,
+            panels[1],
+            application.panel(PanelId::Right),
+            application.focus() == FocusTarget::Panel
+                && application.active_panel() == PanelId::Right,
+            theme,
+            behavior,
+        );
+    }
+    if let Some(shell) = layout.shell {
+        render_shell(
+            frame,
+            shell,
+            terminal,
+            status,
+            application.focus() == FocusTarget::Shell,
+            theme,
+        );
+    }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum LayoutPolicy {
-    Empty,
-    TooSmall,
-    Panels([Rect; 2]),
+pub fn shell_grid_size(area: Rect, application: &ApplicationState) -> Option<(u16, u16)> {
+    let shell = shell_area(area, application)?;
+    Some((
+        shell.width.saturating_sub(2),
+        shell.height.saturating_sub(2),
+    ))
+    .filter(|(columns, rows)| *columns > 0 && *rows > 0)
 }
 
-fn layout_policy(area: Rect) -> LayoutPolicy {
+pub fn shell_area(area: Rect, application: &ApplicationState) -> Option<Rect> {
+    view_layout(area, application).shell
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ViewLayout {
+    panels: Option<[Rect; 2]>,
+    shell: Option<Rect>,
+    message: Option<String>,
+}
+
+fn view_layout(area: Rect, application: &ApplicationState) -> ViewLayout {
     if area.width == 0 || area.height == 0 {
-        return LayoutPolicy::Empty;
+        return ViewLayout {
+            panels: None,
+            shell: None,
+            message: None,
+        };
     }
-    if area.width < MINIMUM_WIDTH || area.height < MINIMUM_HEIGHT {
-        return LayoutPolicy::TooSmall;
+    let required_height = if application.shell().collapsed() || application.shell().maximized() {
+        MINIMUM_HEIGHT
+    } else {
+        MINIMUM_HEIGHT * 2
+    };
+    if area.width < MINIMUM_WIDTH || area.height < required_height {
+        return ViewLayout {
+            panels: None,
+            shell: None,
+            message: Some(format!(
+                "Resize terminal: need at least {MINIMUM_WIDTH}x{required_height}"
+            )),
+        };
     }
+    if application.shell().collapsed() {
+        return ViewLayout {
+            panels: Some(split_panels(area)),
+            shell: None,
+            message: None,
+        };
+    }
+    if application.shell().maximized() {
+        return ViewLayout {
+            panels: None,
+            shell: Some(area),
+            message: None,
+        };
+    }
+    let shell_rows = application
+        .shell()
+        .preferred_rows()
+        .min(area.height.saturating_sub(MINIMUM_HEIGHT))
+        .max(MINIMUM_HEIGHT);
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(MINIMUM_HEIGHT),
+            Constraint::Length(shell_rows),
+        ])
+        .split(area);
+    ViewLayout {
+        panels: Some(split_panels(vertical[0])),
+        shell: Some(vertical[1]),
+        message: None,
+    }
+}
+
+fn split_panels(area: Rect) -> [Rect; 2] {
     let panels = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(area);
-    LayoutPolicy::Panels([panels[0], panels[1]])
+    [panels[0], panels[1]]
+}
+
+fn render_shell(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    terminal: Option<&GridSnapshot>,
+    status: Option<&str>,
+    focused: bool,
+    theme: &Theme,
+) {
+    let border = if focused {
+        theme.active_border
+    } else {
+        theme.inactive_border
+    };
+    let title = status
+        .map(|status| format!("Shell — {status}"))
+        .unwrap_or_else(|| "Shell".to_owned());
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(title)
+        .border_style(Style::default().fg(border))
+        .style(Style::default().fg(theme.foreground).bg(theme.background));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let Some(terminal) = terminal else {
+        return;
+    };
+    let buffer = frame.buffer_mut();
+    for cell in &terminal.cells {
+        if cell.column >= inner.width || cell.row >= inner.height || cell.attributes.wide_spacer {
+            continue;
+        }
+        let mut foreground = terminal_color(cell.foreground, theme.foreground);
+        let mut background = terminal_color(cell.background, theme.background);
+        if cell.attributes.inverse {
+            std::mem::swap(&mut foreground, &mut background);
+        }
+        let mut style = Style::default().fg(foreground).bg(background);
+        if cell.attributes.bold {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        if cell.attributes.italic {
+            style = style.add_modifier(Modifier::ITALIC);
+        }
+        if cell.attributes.underline {
+            style = style.add_modifier(Modifier::UNDERLINED);
+        }
+        if cell.attributes.dim {
+            style = style.add_modifier(Modifier::DIM);
+        }
+        if cell.attributes.hidden {
+            style = style.add_modifier(Modifier::HIDDEN);
+        }
+        if cell.attributes.strikeout {
+            style = style.add_modifier(Modifier::CROSSED_OUT);
+        }
+        buffer[(inner.x + cell.column, inner.y + cell.row)]
+            .set_symbol(&cell.text)
+            .set_style(style);
+    }
+    if focused
+        && terminal.cursor.visible
+        && terminal.cursor.column < inner.width
+        && terminal.cursor.row < inner.height
+    {
+        frame.set_cursor_position((
+            inner.x + terminal.cursor.column,
+            inner.y + terminal.cursor.row,
+        ));
+    }
+}
+
+fn terminal_color(color: TerminalColor, default: Color) -> Color {
+    match color {
+        TerminalColor::DefaultForeground | TerminalColor::DefaultBackground => default,
+        TerminalColor::Indexed(index) => Color::Indexed(index),
+        TerminalColor::Rgb(red, green, blue) => Color::Rgb(red, green, blue),
+    }
 }
 
 fn render_panel(
@@ -141,6 +313,7 @@ mod tests {
         application::{Command, Event, LocationSnapshot},
         location::{EntryKind, IdentityFactory},
     };
+    use aardvark_terminal::state::{GridSize, TerminalState, TerminalStateEngine};
     use ratatui::{Terminal, backend::TestBackend};
 
     use super::*;
@@ -254,17 +427,83 @@ mod tests {
 
     #[test]
     fn zero_and_odd_terminal_sizes_have_deterministic_layout_policies() {
-        assert_eq!(layout_policy(Rect::new(0, 0, 0, 0)), LayoutPolicy::Empty);
+        let application = ApplicationState::new(snapshot("left", &[]), snapshot("right", &[]));
         assert_eq!(
-            layout_policy(Rect::new(0, 0, MINIMUM_WIDTH - 1, MINIMUM_HEIGHT)),
-            LayoutPolicy::TooSmall
+            view_layout(Rect::new(0, 0, 0, 0), &application).panels,
+            None
         );
-        let LayoutPolicy::Panels([left, right]) =
-            layout_policy(Rect::new(0, 0, 21, MINIMUM_HEIGHT))
-        else {
-            panic!("odd usable width should render panels");
-        };
+        assert!(
+            view_layout(
+                Rect::new(0, 0, MINIMUM_WIDTH - 1, MINIMUM_HEIGHT),
+                &application
+            )
+            .message
+            .is_some()
+        );
+        let [left, right] = split_panels(Rect::new(0, 0, 21, MINIMUM_HEIGHT));
         assert_eq!(left.width + right.width, 21);
         assert_eq!(left.width.abs_diff(right.width), 1);
+    }
+
+    #[test]
+    fn shell_and_panels_render_and_retain_state_across_layout_commands() {
+        let mut application = ApplicationState::new(
+            snapshot("LEFT", &[("selected", EntryKind::File)]),
+            snapshot("RIGHT", &[]),
+        );
+        let mut shell = TerminalStateEngine::new(GridSize::new(38, 4));
+        shell.feed(b"shell-state");
+        let config = crate::config::Config::default();
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+
+        terminal
+            .draw(|frame| {
+                render_with_shell(
+                    frame,
+                    &application,
+                    Some(&shell.snapshot()),
+                    &config.theme,
+                    &config.behavior,
+                )
+            })
+            .unwrap();
+        assert!(line(&terminal, 0).contains("LEFT"));
+        assert!(line(&terminal, 3).contains("Shell"));
+        assert!(line(&terminal, 4).contains("shell-state"));
+
+        application.handle_event(Event::Command(Command::ToggleShellCollapsed));
+        terminal
+            .draw(|frame| {
+                render_with_shell(
+                    frame,
+                    &application,
+                    Some(&shell.snapshot()),
+                    &config.theme,
+                    &config.behavior,
+                )
+            })
+            .unwrap();
+        assert!(!line(&terminal, 3).contains("Shell"));
+        assert_eq!(
+            shell.snapshot().cells[0].text,
+            "s",
+            "layout changes must not recreate terminal state"
+        );
+
+        application.handle_event(Event::Command(Command::ToggleShellCollapsed));
+        application.handle_event(Event::Command(Command::ToggleShellMaximized));
+        terminal
+            .draw(|frame| {
+                render_with_shell(
+                    frame,
+                    &application,
+                    Some(&shell.snapshot()),
+                    &config.theme,
+                    &config.behavior,
+                )
+            })
+            .unwrap();
+        assert!(line(&terminal, 0).contains("Shell"));
+        assert!(!line(&terminal, 0).contains("LEFT"));
     }
 }
