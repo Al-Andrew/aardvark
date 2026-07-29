@@ -102,6 +102,7 @@ fn panels_are_driven_independently_through_application_events() {
 #[test]
 fn commands_have_stable_unique_names_and_can_be_looked_up() {
     let expected = [
+        "app.quit",
         "panel.focus-other",
         "panel.cursor-up",
         "panel.cursor-down",

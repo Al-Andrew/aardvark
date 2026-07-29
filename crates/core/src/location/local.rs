@@ -28,6 +28,22 @@ impl LocalLocation {
     pub fn root(&self) -> &Path {
         &self.root
     }
+
+    pub fn from_identity(identity: &LocationId) -> Result<Self, LocalLocationError> {
+        if identity.provider() != IdentityFactory::local().provider() {
+            return Err(LocalLocationError::ForeignLocation);
+        }
+        let path = PathBuf::from(super::native_os_string(&identity.key));
+        Self::new(&path).map_err(|source| LocalLocationError::io("open", &path, source))
+    }
+
+    pub fn open_entry(&self, entry: &EntryId) -> Result<Self, LocalLocationError> {
+        if entry.location() != &self.identity {
+            return Err(LocalLocationError::ForeignEntry);
+        }
+        let path = PathBuf::from(entry.native_key());
+        Self::new(&path).map_err(|source| LocalLocationError::io("open", &path, source))
+    }
 }
 
 impl LocationSession for LocalLocation {
@@ -117,6 +133,7 @@ pub enum LocalLocationError {
         source: io::Error,
     },
     ForeignEntry,
+    ForeignLocation,
 }
 
 impl LocalLocationError {
@@ -142,6 +159,9 @@ impl fmt::Display for LocalLocationError {
             Self::ForeignEntry => {
                 formatter.write_str("entry does not belong to this location session")
             }
+            Self::ForeignLocation => {
+                formatter.write_str("location does not belong to the local provider")
+            }
         }
     }
 }
@@ -150,7 +170,7 @@ impl Error for LocalLocationError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
-            Self::ForeignEntry => None,
+            Self::ForeignEntry | Self::ForeignLocation => None,
         }
     }
 }

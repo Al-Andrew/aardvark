@@ -69,6 +69,7 @@ macro_rules! command_names {
 }
 
 command_names! {
+    Quit => "app.quit",
     FocusOtherPanel => "panel.focus-other",
     CursorUp => "panel.cursor-up",
     CursorDown => "panel.cursor-down",
@@ -97,6 +98,7 @@ impl Error for UnknownCommandName {}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Command {
+    Quit,
     FocusOtherPanel,
     CursorUp,
     CursorDown,
@@ -115,6 +117,7 @@ pub enum Command {
 impl Command {
     pub const fn name(&self) -> CommandName {
         match self {
+            Self::Quit => CommandName::Quit,
             Self::FocusOtherPanel => CommandName::FocusOtherPanel,
             Self::CursorUp => CommandName::CursorUp,
             Self::CursorDown => CommandName::CursorDown,
@@ -133,6 +136,7 @@ impl Command {
 
     pub fn from_name(name: CommandName) -> Result<Self, CommandPayloadError> {
         match name {
+            CommandName::Quit => Ok(Self::Quit),
             CommandName::FocusOtherPanel => Ok(Self::FocusOtherPanel),
             CommandName::CursorUp => Ok(Self::CursorUp),
             CommandName::CursorDown => Ok(Self::CursorDown),
@@ -457,6 +461,10 @@ impl PanelModel {
             .collect()
     }
 
+    pub fn is_selected(&self, entry: &EntryId) -> bool {
+        self.selected.contains(entry)
+    }
+
     pub fn is_navigation_pending(&self) -> bool {
         self.pending.is_some()
     }
@@ -618,6 +626,7 @@ impl ApplicationState {
 
     fn handle_command(&mut self, command: Command) -> Vec<Effect> {
         match command {
+            Command::Quit => Vec::new(),
             Command::FocusOtherPanel => {
                 self.active_panel = self.active_panel.other();
                 Vec::new()
