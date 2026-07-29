@@ -9,7 +9,7 @@ use std::{
 
 use aardvark_terminal::{
     InputError, MAX_INPUT_CHUNK_BYTES, PtyTerminalSession, SessionEvent, ShellConfig,
-    TerminalSession, TerminalSize,
+    ShutdownStatus, TerminalSession, TerminalSize,
 };
 
 fn collect_until_exit(
@@ -22,8 +22,75 @@ fn collect_until_exit(
             Some(SessionEvent::Output(bytes)) => output.extend(bytes),
             Some(SessionEvent::Exited(status)) => return (output, status.exit_code()),
             None if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
-            None => panic!("shell did not exit before deadline"),
+            None => panic!(
+                "PTY layer did not report child exit before deadline; output={:?}",
+                String::from_utf8_lossy(&output)
+            ),
         }
+    }
+}
+
+#[test]
+fn forced_child_exit_is_reported_without_hanging_the_pty_layer() {
+    let config = ShellConfig {
+        executable: OsString::from("/bin/sh"),
+        args: vec![
+            OsString::from("-c"),
+            OsString::from("printf 'before-signal'; kill -KILL $$"),
+        ],
+        ..ShellConfig::default()
+    };
+    let mut session = PtyTerminalSession::spawn(config, TerminalSize::new(80, 24))
+        .expect("PTY layer failed to spawn forced-exit fixture");
+
+    let (output, exit_code) = collect_until_exit(&mut session);
+
+    assert!(
+        String::from_utf8_lossy(&output).contains("before-signal"),
+        "PTY layer lost output emitted before forced child exit: {:?}",
+        String::from_utf8_lossy(&output)
+    );
+    assert_ne!(exit_code, 0, "PTY layer reported forced exit as success");
+}
+
+#[test]
+fn repeated_shell_creation_releases_each_pty_lifecycle() {
+    for iteration in 0..8 {
+        let marker = format!("shell-{iteration}");
+        let config = ShellConfig {
+            executable: OsString::from("/bin/sh"),
+            args: vec![
+                OsString::from("-c"),
+                OsString::from(format!("printf '{marker}'")),
+            ],
+            ..ShellConfig::default()
+        };
+        let mut session = PtyTerminalSession::spawn(config, TerminalSize::new(40, 8))
+            .unwrap_or_else(|error| {
+                panic!("PTY layer failed to create shell iteration {iteration}: {error}")
+            });
+
+        let (output, exit_code) = collect_until_exit(&mut session);
+        assert_eq!(
+            exit_code,
+            0,
+            "PTY layer returned a failing status at iteration {iteration}; output={:?}",
+            String::from_utf8_lossy(&output)
+        );
+        assert!(
+            String::from_utf8_lossy(&output).contains(&marker),
+            "PTY layer lost output at iteration {iteration}; output={:?}",
+            String::from_utf8_lossy(&output)
+        );
+        assert_eq!(
+            session
+                .shutdown_timeout(Duration::from_secs(2))
+                .unwrap_or_else(|error| panic!(
+                    "PTY layer cleanup failed at iteration {iteration}: {error}"
+                )),
+            ShutdownStatus::Complete,
+            "PTY layer cleanup timed out at iteration {iteration}"
+        );
     }
 }
 

@@ -7,7 +7,7 @@ use std::{
 };
 
 use aardvark_terminal::{
-    PtyTerminalSession, SessionEvent, ShellConfig, TerminalSession, TerminalSize,
+    PtyTerminalSession, SessionEvent, ShellConfig, ShutdownStatus, TerminalSession, TerminalSize,
 };
 
 fn collect_until_exit(
@@ -20,7 +20,10 @@ fn collect_until_exit(
             Some(SessionEvent::Output(bytes)) => output.extend(bytes),
             Some(SessionEvent::Exited(status)) => return (output, status.exit_code()),
             None if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-            None => panic!("PowerShell did not exit before deadline"),
+            None => panic!(
+                "PTY/ConPTY layer did not report PowerShell exit before deadline; output={:?}",
+                String::from_utf8_lossy(&output)
+            ),
         }
     }
 }
@@ -81,4 +84,48 @@ fn powershell_shutdown_is_initiated_without_waiting_for_process_cleanup() {
 
     let (_, exit_code) = collect_until_exit(&mut session);
     assert_ne!(exit_code, 0);
+}
+
+#[test]
+fn repeated_powershell_creation_releases_each_conpty_lifecycle() {
+    for iteration in 0..8 {
+        let marker = format!("conpty-{iteration}");
+        let config = ShellConfig {
+            executable: OsString::from("powershell.exe"),
+            args: vec![
+                OsString::from("-NoLogo"),
+                OsString::from("-NoProfile"),
+                OsString::from("-NonInteractive"),
+                OsString::from("-Command"),
+                OsString::from(format!("[Console]::Write('{marker}')")),
+            ],
+            ..ShellConfig::default()
+        };
+        let mut session = PtyTerminalSession::spawn(config, TerminalSize::new(40, 8))
+            .unwrap_or_else(|error| {
+                panic!("PTY/ConPTY layer failed to create shell iteration {iteration}: {error}")
+            });
+
+        let (output, exit_code) = collect_until_exit(&mut session);
+        assert_eq!(
+            exit_code,
+            0,
+            "PTY/ConPTY layer returned a failing status at iteration {iteration}; output={:?}",
+            String::from_utf8_lossy(&output)
+        );
+        assert!(
+            String::from_utf8_lossy(&output).contains(&marker),
+            "PTY/ConPTY layer lost output at iteration {iteration}; output={:?}",
+            String::from_utf8_lossy(&output)
+        );
+        assert_eq!(
+            session
+                .shutdown_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|error| panic!(
+                    "PTY/ConPTY cleanup failed at iteration {iteration}: {error}"
+                )),
+            ShutdownStatus::Complete,
+            "PTY/ConPTY cleanup timed out at iteration {iteration}"
+        );
+    }
 }

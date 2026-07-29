@@ -16,6 +16,9 @@ Builds and tests run on Linux and Windows. Core tests must use injected fake
 adapters for terminal, filesystem, and network boundaries; they must not depend
 on a real terminal or network service.
 
+The native embedded-shell scenarios and their terminal-versus-PTY diagnostics
+are documented in [embedded-shell-tests.md](embedded-shell-tests.md).
+
 ## Errors
 
 - Return typed errors from library boundaries. Preserve the source error and

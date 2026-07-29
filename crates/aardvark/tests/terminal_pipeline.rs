@@ -45,7 +45,16 @@ mod unix_pipeline {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        panic!("PTY fixture did not reach its expected terminal state");
+        let snapshot = shell.snapshot();
+        panic!(
+            "terminal layer did not reach its expected state before the deadline; \
+             shell_status={:?}, size={:?}, alternate_screen={}, cursor={:?}, visible_text={:?}",
+            shell.status(),
+            snapshot.size,
+            snapshot.alternate_screen,
+            snapshot.cursor,
+            visible_text(&snapshot),
+        );
     }
 
     fn visible_text(snapshot: &aardvark_terminal::state::GridSnapshot) -> String {
@@ -54,6 +63,26 @@ mod unix_pipeline {
             .iter()
             .map(|cell| cell.text.as_str())
             .collect()
+    }
+
+    fn tick_until_status(
+        shell: &mut ShellComposition<PtyTerminalSession, TerminalStateEngine, DisabledClipboard>,
+        expected: &str,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            shell.tick().unwrap();
+            if shell.status() == Some(expected) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!(
+            "PTY layer did not report the expected lifecycle status before the deadline; \
+             expected={expected:?}, actual={:?}, visible_text={:?}",
+            shell.status(),
+            visible_text(&shell.snapshot()),
+        );
     }
 
     #[test]
@@ -189,6 +218,7 @@ printf '\r\nACK:%s' "$routed"
         tick_until(&mut shell, |snapshot| {
             visible_text(snapshot).contains("ACK:routed-through")
         });
+        tick_until_status(&mut shell, "Shell session exited with status 0");
 
         application.handle_event(Event::Command(Command::ToggleShellMaximized));
         let config = Config::default();
@@ -213,22 +243,181 @@ printf '\r\nACK:%s' "$routed"
 }
 
 #[cfg(target_os = "windows")]
-#[test]
-fn windows_pipeline_uses_the_same_platform_neutral_contract_types() {
-    fn assert_contract<
-        S: aardvark_terminal::TerminalSession,
-        T: aardvark_terminal::state::TerminalState,
-    >() {
+mod windows_pipeline {
+    use std::{
+        ffi::OsString,
+        time::{Duration, Instant},
+    };
+
+    use aardvark::shell::{DisabledClipboard, ShellComposition};
+    use aardvark_core::{
+        application::{ApplicationState, Command, Event, LocationSnapshot},
+        location::IdentityFactory,
+    };
+    use aardvark_terminal::{
+        PtyTerminalSession, ShellConfig, TerminalSession, TerminalSize,
+        state::{CursorShape, GridSize, TerminalState, TerminalStateEngine},
+    };
+    use aardvark_tui::input::{InputDispatch, Keymap, ShellViewport};
+    use crossterm::event::Event as TerminalEvent;
+
+    fn location(name: &str) -> LocationSnapshot {
+        let identities = IdentityFactory::new(format!("windows-pipeline-{name}")).unwrap();
+        let id = identities.location_from_bytes(name.as_bytes());
+        LocationSnapshot::new(id, name.into(), Vec::new()).unwrap()
     }
-    assert_contract::<
-        aardvark_terminal::PtyTerminalSession,
-        aardvark_terminal::state::TerminalStateEngine,
-    >();
-    assert_eq!(
-        aardvark_terminal::TerminalSize::new(120, 40)
-            .validate()
-            .unwrap()
-            .columns,
-        120
-    );
+
+    fn visible_text(snapshot: &aardvark_terminal::state::GridSnapshot) -> String {
+        snapshot
+            .cells
+            .iter()
+            .map(|cell| cell.text.as_str())
+            .collect()
+    }
+
+    fn tick_until(
+        shell: &mut ShellComposition<PtyTerminalSession, TerminalStateEngine, DisabledClipboard>,
+        expected: &str,
+        predicate: impl Fn(
+            &ShellComposition<PtyTerminalSession, TerminalStateEngine, DisabledClipboard>,
+        ) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            shell.tick().expect("PTY layer failed while polling ConPTY");
+            if predicate(shell) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let snapshot = shell.snapshot();
+        panic!(
+            "terminal layer did not observe {expected} before the deadline; \
+             shell_status={:?}, size={:?}, alternate_screen={}, cursor={:?}, visible_text={:?}",
+            shell.status(),
+            snapshot.size,
+            snapshot.alternate_screen,
+            snapshot.cursor,
+            visible_text(&snapshot),
+        );
+    }
+
+    #[test]
+    fn conpty_emulator_and_production_input_cover_the_embedded_shell_contract() {
+        let script = r#"
+$escape = [char]27
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+[Console]::Write("abcdefghijklmnopqrstuvwxyz")
+$null = [Console]::ReadLine()
+[Console]::Write("$escape[?1049h$escape[2J$escape[H$escape[?25h$escape[6 q$escape[?2004h")
+[Console]::Write("界 default")
+$routed = [Console]::ReadLine()
+[Console]::Write("`r`nACK:$routed")
+"#;
+        let config = ShellConfig {
+            executable: OsString::from("powershell.exe"),
+            args: vec![
+                OsString::from("-NoLogo"),
+                OsString::from("-NoProfile"),
+                OsString::from("-NonInteractive"),
+                OsString::from("-Command"),
+                OsString::from(script),
+            ],
+            ..ShellConfig::default()
+        };
+        let session = PtyTerminalSession::spawn(config, TerminalSize::new(10, 4))
+            .expect("PTY layer failed to create ConPTY");
+        let terminal = TerminalStateEngine::new(GridSize::new(10, 4));
+        let mut shell = ShellComposition::new(session, terminal, DisabledClipboard);
+
+        tick_until(&mut shell, "initial child output", |shell| {
+            visible_text(&shell.snapshot()).contains("yz")
+        });
+        shell
+            .session()
+            .resize(TerminalSize::new(24, 8))
+            .expect("PTY layer failed to resize ConPTY");
+        shell.terminal_mut().resize(GridSize::new(24, 8));
+        assert!(
+            visible_text(&shell.snapshot()).contains("abcdefghijklmnop"),
+            "terminal layer did not reflow primary-screen content after resize"
+        );
+        shell.queue_input(b"\r\n");
+
+        tick_until(&mut shell, "alternate-screen terminal modes", |shell| {
+            let snapshot = shell.snapshot();
+            snapshot.alternate_screen && snapshot.bracketed_paste
+        });
+        let snapshot = shell.snapshot();
+        assert_eq!(snapshot.size, GridSize::new(24, 8), "terminal layer size");
+        assert!(snapshot.alternate_screen, "terminal layer alternate screen");
+        assert!(snapshot.bracketed_paste, "terminal layer paste mode");
+        assert!(snapshot.cursor.visible, "terminal layer cursor visibility");
+        assert_eq!(
+            snapshot.cursor.shape,
+            CursorShape::Bar,
+            "terminal layer cursor shape"
+        );
+        let wide = snapshot
+            .cells
+            .iter()
+            .find(|cell| cell.text == "界")
+            .expect("terminal layer did not retain the wide Unicode cell");
+        assert!(wide.attributes.wide, "terminal layer Unicode width");
+        assert!(
+            snapshot
+                .cells
+                .iter()
+                .any(|cell| cell.attributes.wide_spacer),
+            "terminal layer Unicode spacer"
+        );
+
+        let mut application = ApplicationState::new(location("left"), location("right"));
+        application.handle_event(Event::Command(Command::FocusShell));
+        let mut keymap = Keymap::from_bindings([("ctrl+o", "shell.focus")]).unwrap();
+        let dispatch = keymap.route(
+            &mut application,
+            TerminalEvent::Paste("pasted".to_owned()),
+            &snapshot,
+            Some(ShellViewport {
+                x: 0,
+                y: 0,
+                width: 24,
+                height: 8,
+            }),
+        );
+        assert_eq!(
+            dispatch,
+            InputDispatch::ShellInput(b"\x1b[200~pasted\x1b[201~".to_vec()),
+            "terminal input layer bracketed paste"
+        );
+
+        assert!(shell.queue_input(b"routed-through-production\r\n"));
+        tick_until(&mut shell, "routed child acknowledgement", |shell| {
+            visible_text(&shell.snapshot()).contains("ACK:routed-through")
+        });
+        tick_until(&mut shell, "clean child exit", |shell| {
+            shell.status() == Some("Shell session exited with status 0")
+        });
+    }
+
+    #[test]
+    fn windows_pipeline_uses_the_platform_neutral_contract_types() {
+        fn assert_contract<
+            S: aardvark_terminal::TerminalSession,
+            T: aardvark_terminal::state::TerminalState,
+        >() {
+        }
+        assert_contract::<
+            aardvark_terminal::PtyTerminalSession,
+            aardvark_terminal::state::TerminalStateEngine,
+        >();
+        assert_eq!(
+            aardvark_terminal::TerminalSize::new(120, 40)
+                .validate()
+                .unwrap()
+                .columns,
+            120
+        );
+    }
 }
