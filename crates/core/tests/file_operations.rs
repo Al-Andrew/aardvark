@@ -16,8 +16,8 @@ use aardvark_core::{
     },
     operation::{
         CancellationToken, Confirmation, ConfirmationPolicy, ConflictPolicy, CopyRequest,
-        FileCopyFailure, FileOperation, OperationConfig, OperationEngine, OperationError,
-        OperationEvent,
+        FileCopyFailure, FileOperation, MoveEntry, MoveRequest, OperationConfig, OperationEngine,
+        OperationError, OperationEvent,
     },
 };
 use tokio::io::AsyncWrite;
@@ -329,27 +329,67 @@ async fn copy_failure_through_file_operation(
 async fn move_keeps_source_until_destination_passes_verification() {
     let source_directory = tempfile::tempdir().unwrap();
     fs::write(source_directory.path().join("source"), b"verify me").unwrap();
-    let source = LocalLocation::new(source_directory.path()).unwrap();
-    let entry = named_entry(&source, "source").await;
     let destination = FakeDestination::new(None, Some(0));
+    let runtime = LocationRuntime::new()
+        .with_adapter(destination.clone())
+        .unwrap();
+    let source = runtime.open_local(source_directory.path()).unwrap();
+    let entry = source.list().await.unwrap().remove(0);
+    let request = MoveRequest::new(
+        vec![MoveEntry::new(entry.id().clone(), "output")],
+        destination.identity.clone(),
+        Confirmation::Confirmed,
+    );
 
-    let error = engine(32, ConfirmationPolicy::Require)
-        .move_entry(
-            &source,
-            entry.id(),
-            &destination,
-            OsStr::new("output"),
-            ConflictPolicy::Fail,
-            Confirmation::Confirmed,
-            &CancellationToken::default(),
-            |_| {},
-        )
-        .await
-        .unwrap_err();
+    let failure = FileOperation::new(
+        runtime,
+        OperationConfig::new(32, ConfirmationPolicy::Require),
+    )
+    .unwrap()
+    .move_entries(&request, &CancellationToken::default(), |_| {})
+    .await
+    .unwrap_err();
 
-    assert!(matches!(error, OperationError::VerificationFailed { .. }));
-    assert!(source_directory.path().join("source").exists());
-    assert!(destination.state.lock().unwrap().deleted);
+    assert!(matches!(
+        failure.error(),
+        OperationError::VerificationFailed { .. }
+    ));
+    assert_eq!(failure.completed_entries(), 0);
+    assert_eq!(failure.source().unwrap().entries().len(), 1);
+    assert!(failure.destination().unwrap().entries().is_empty());
+}
+
+#[tokio::test]
+async fn move_cleanup_failure_is_observable_without_deleting_the_source() {
+    let source_directory = tempfile::tempdir().unwrap();
+    fs::write(source_directory.path().join("source"), b"verify me").unwrap();
+    let destination = FakeDestination::new(None, None)
+        .with_inspect_failure()
+        .with_delete_failure();
+    let runtime = LocationRuntime::new()
+        .with_adapter(destination.clone())
+        .unwrap();
+    let source = runtime.open_local(source_directory.path()).unwrap();
+    let entry = source.list().await.unwrap().remove(0);
+    let request = MoveRequest::new(
+        vec![MoveEntry::new(entry.id().clone(), "output")],
+        destination.identity.clone(),
+        Confirmation::Confirmed,
+    );
+
+    let failure = FileOperation::new(
+        runtime,
+        OperationConfig::new(32, ConfirmationPolicy::Require),
+    )
+    .unwrap()
+    .move_entries(&request, &CancellationToken::default(), |_| {})
+    .await
+    .unwrap_err();
+
+    assert!(matches!(failure.error(), OperationError::Cleanup { .. }));
+    assert_eq!(failure.completed_entries(), 0);
+    assert_eq!(failure.source().unwrap().entries().len(), 1);
+    assert_eq!(failure.destination().unwrap().entries().len(), 1);
 }
 
 #[derive(Debug)]
@@ -588,6 +628,12 @@ struct FakePendingWrite {
     entry: Entry,
 }
 
+impl Drop for FakePendingWrite {
+    fn drop(&mut self) {
+        self.state.lock().unwrap().staged.clear();
+    }
+}
+
 impl PendingWrite for FakePendingWrite {
     type Error = FakeError;
 
@@ -599,20 +645,24 @@ impl PendingWrite for FakePendingWrite {
     fn commit(
         self: Box<Self>,
         _existing: ExistingEntryPolicy,
-    ) -> SessionFuture<'static, PublishOutcome, Self::Error> {
+    ) -> SessionFuture<'static, PublishOutcome<Self::Error>, Self::Error> {
         Box::pin(async move {
+            let entry = self.entry.clone();
             let mut state = self.state.lock().unwrap();
             state.output = std::mem::take(&mut state.staged);
             state.committed = true;
-            Ok(PublishOutcome::Published(self.entry))
+            drop(state);
+            Ok(PublishOutcome::Published(entry))
         })
     }
 
     fn abort(self: Box<Self>) -> SessionFuture<'static, (), Self::Error> {
         Box::pin(async move {
-            let mut state = self.state.lock().unwrap();
-            state.staged.clear();
-            state.aborted = true;
+            {
+                let mut state = self.state.lock().unwrap();
+                state.staged.clear();
+                state.aborted = true;
+            }
             Ok(())
         })
     }

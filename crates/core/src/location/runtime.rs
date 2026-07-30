@@ -388,13 +388,19 @@ where
     fn commit(
         self: Box<Self>,
         existing: ExistingEntryPolicy,
-    ) -> SessionFuture<'static, PublishOutcome, Self::Error> {
+    ) -> SessionFuture<'static, PublishOutcome<Self::Error>, Self::Error> {
         let Self { pending, provider } = *self;
         Box::pin(async move {
-            pending
-                .commit(existing)
-                .await
-                .map_err(|source| RuntimeError::adapter(provider, "publish output", source))
+            let outcome = pending.commit(existing).await.map_err(|source| {
+                RuntimeError::adapter(provider.clone(), "publish output", source)
+            })?;
+            Ok(match outcome {
+                PublishOutcome::Published(entry) => PublishOutcome::Published(entry),
+                PublishOutcome::Conflict { existing, pending } => PublishOutcome::Conflict {
+                    existing,
+                    pending: Box::new(ErasedPendingWrite { pending, provider }),
+                },
+            })
         })
     }
 

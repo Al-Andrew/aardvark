@@ -413,6 +413,7 @@ fn operation_failure_kind(error: &OperationError) -> OperationFailureKind {
             )
         }
         OperationError::InvalidBufferSize
+        | OperationError::InvalidMoveRequest
         | OperationError::Io { .. }
         | OperationError::Location { .. }
         | OperationError::Cleanup { .. } => OperationFailureKind::Io,

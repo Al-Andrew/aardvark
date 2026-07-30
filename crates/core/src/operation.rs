@@ -12,7 +12,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::location::{
     Entry, EntryId, EntryKind, ExistingEntryPolicy, LocationId, LocationRuntime, LocationSession,
-    Mutation, PublishOutcome, RuntimeSession,
+    Mutation, PendingWrite, PublishOutcome, RuntimeError, RuntimeSession,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -234,6 +234,241 @@ impl Error for FileCopyFailure {
 }
 
 #[derive(Clone, Debug)]
+pub struct MoveEntry {
+    entry: EntryId,
+    destination_name: OsString,
+}
+
+impl MoveEntry {
+    pub fn new(entry: EntryId, destination_name: impl Into<OsString>) -> Self {
+        Self {
+            entry,
+            destination_name: destination_name.into(),
+        }
+    }
+
+    pub fn entry(&self) -> &EntryId {
+        &self.entry
+    }
+
+    pub fn destination_name(&self) -> &OsStr {
+        &self.destination_name
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MoveRequest {
+    entries: Vec<MoveEntry>,
+    destination: LocationId,
+    confirmation: Confirmation,
+}
+
+impl MoveRequest {
+    pub fn new(
+        entries: Vec<MoveEntry>,
+        destination: LocationId,
+        confirmation: Confirmation,
+    ) -> Self {
+        Self {
+            entries,
+            destination,
+            confirmation,
+        }
+    }
+
+    pub fn entries(&self) -> &[MoveEntry] {
+        &self.entries
+    }
+
+    pub fn destination(&self) -> &LocationId {
+        &self.destination
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MoveProgress {
+    entry: EntryId,
+    progress: Progress,
+}
+
+impl MoveProgress {
+    pub fn entry(&self) -> &EntryId {
+        &self.entry
+    }
+
+    pub fn progress(&self) -> Progress {
+        self.progress
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MoveConflictDecision {
+    Skip,
+    Replace,
+}
+
+#[derive(Clone, Debug)]
+pub struct MoveCompletion {
+    completed_entries: usize,
+    skipped_entries: usize,
+    source: LocationRefresh,
+    destination: LocationRefresh,
+}
+
+impl MoveCompletion {
+    pub fn completed_entries(&self) -> usize {
+        self.completed_entries
+    }
+
+    pub fn skipped_entries(&self) -> usize {
+        self.skipped_entries
+    }
+
+    pub fn source(&self) -> &LocationRefresh {
+        &self.source
+    }
+
+    pub fn destination(&self) -> &LocationRefresh {
+        &self.destination
+    }
+}
+
+#[derive(Debug)]
+pub enum MoveStep {
+    Completed(MoveCompletion),
+    Paused(MovePause),
+}
+
+#[derive(Debug)]
+pub struct MovePause {
+    workflow: MoveWorkflow,
+    source: LocationRefresh,
+    destination: LocationRefresh,
+}
+
+impl MovePause {
+    pub fn entry(&self) -> &MoveEntry {
+        &self.workflow.request.entries[self.workflow.next_entry]
+    }
+
+    pub fn completed_entries(&self) -> usize {
+        self.workflow.completed_entries
+    }
+
+    pub fn skipped_entries(&self) -> usize {
+        self.workflow.skipped_entries
+    }
+
+    pub fn source(&self) -> &LocationRefresh {
+        &self.source
+    }
+
+    pub fn destination(&self) -> &LocationRefresh {
+        &self.destination
+    }
+
+    pub async fn resume<F>(
+        self,
+        decision: MoveConflictDecision,
+        cancellation: &CancellationToken,
+        progress: F,
+    ) -> Result<MoveStep, MoveFailure>
+    where
+        F: FnMut(MoveProgress),
+    {
+        self.workflow
+            .advance(Some(decision), cancellation, progress)
+            .await
+    }
+}
+
+#[derive(Debug)]
+pub struct MoveFailure {
+    operation_error: Option<OperationError>,
+    completed_entries: usize,
+    skipped_entries: usize,
+    entry: Option<MoveEntry>,
+    source: Option<LocationRefresh>,
+    source_refresh_error: Option<OperationError>,
+    destination: Option<LocationRefresh>,
+    destination_refresh_error: Option<OperationError>,
+}
+
+impl MoveFailure {
+    pub fn error(&self) -> &OperationError {
+        self.operation_error
+            .as_ref()
+            .or(self.source_refresh_error.as_ref())
+            .or(self.destination_refresh_error.as_ref())
+            .expect("a move failure retains at least one cause")
+    }
+
+    pub fn completed_entries(&self) -> usize {
+        self.completed_entries
+    }
+
+    pub fn skipped_entries(&self) -> usize {
+        self.skipped_entries
+    }
+
+    pub fn entry(&self) -> Option<&MoveEntry> {
+        self.entry.as_ref()
+    }
+
+    pub fn source(&self) -> Option<&LocationRefresh> {
+        self.source.as_ref()
+    }
+
+    pub fn destination(&self) -> Option<&LocationRefresh> {
+        self.destination.as_ref()
+    }
+
+    pub fn source_refresh_error(&self) -> Option<&OperationError> {
+        self.source_refresh_error.as_ref()
+    }
+
+    pub fn destination_refresh_error(&self) -> Option<&OperationError> {
+        self.destination_refresh_error.as_ref()
+    }
+}
+
+impl fmt::Display for MoveFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error().fmt(formatter)
+    }
+}
+
+impl Error for MoveFailure {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.error())
+    }
+}
+
+#[derive(Debug)]
+struct MoveWorkflow {
+    operation: FileOperation,
+    request: MoveRequest,
+    next_entry: usize,
+    completed_entries: usize,
+    skipped_entries: usize,
+    prepared: Option<PreparedMove>,
+}
+
+struct PreparedMove {
+    pending: Box<dyn PendingWrite<Error = RuntimeError>>,
+    transferred: u64,
+}
+
+impl fmt::Debug for PreparedMove {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PreparedMove")
+            .field("transferred", &self.transferred)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct FileOperation {
     runtime: LocationRuntime,
     engine: OperationEngine,
@@ -329,6 +564,506 @@ impl FileOperation {
                     destination_refresh_error,
                 })
             }
+        }
+    }
+
+    pub async fn move_entries<F>(
+        &self,
+        request: &MoveRequest,
+        cancellation: &CancellationToken,
+        progress: F,
+    ) -> Result<MoveStep, MoveFailure>
+    where
+        F: FnMut(MoveProgress),
+    {
+        if request.entries.is_empty()
+            || request
+                .entries
+                .iter()
+                .any(|entry| entry.entry.location() != request.entries[0].entry.location())
+        {
+            return Err(MoveFailure {
+                operation_error: Some(OperationError::InvalidMoveRequest),
+                completed_entries: 0,
+                skipped_entries: 0,
+                entry: request.entries.first().cloned(),
+                source: None,
+                source_refresh_error: None,
+                destination: None,
+                destination_refresh_error: None,
+            });
+        }
+        if let Err(error) = self.engine.require_confirmation(request.confirmation) {
+            return Err(MoveFailure {
+                operation_error: Some(error),
+                completed_entries: 0,
+                skipped_entries: 0,
+                entry: request.entries.first().cloned(),
+                source: None,
+                source_refresh_error: None,
+                destination: None,
+                destination_refresh_error: None,
+            });
+        }
+        MoveWorkflow {
+            operation: self.clone(),
+            request: request.clone(),
+            next_entry: 0,
+            completed_entries: 0,
+            skipped_entries: 0,
+            prepared: None,
+        }
+        .advance(None, cancellation, progress)
+        .await
+    }
+}
+
+impl MoveWorkflow {
+    async fn advance<F>(
+        mut self,
+        decision: Option<MoveConflictDecision>,
+        cancellation: &CancellationToken,
+        mut progress: F,
+    ) -> Result<MoveStep, MoveFailure>
+    where
+        F: FnMut(MoveProgress),
+    {
+        let source = self
+            .operation
+            .runtime
+            .resolve(self.request.entries[0].entry.location())
+            .map_err(|error| {
+                self.failure(
+                    OperationError::location("resolve source", error),
+                    None,
+                    None,
+                )
+            })?;
+        let destination = self
+            .operation
+            .runtime
+            .resolve(&self.request.destination)
+            .map_err(|error| {
+                self.failure(
+                    OperationError::location("resolve destination", error),
+                    None,
+                    None,
+                )
+            })?;
+        self.operation
+            .engine
+            .require_capability(&source, Mutation::Delete)
+            .map_err(|error| self.failure(error, None, None))?;
+
+        if let Some(decision) = decision {
+            if cancellation.is_cancelled() {
+                let cancellation = OperationError::Cancelled;
+                let error = match self.prepared.take() {
+                    Some(prepared) => match prepared.pending.abort().await {
+                        Ok(()) => cancellation,
+                        Err(cleanup) => OperationError::Cleanup {
+                            operation: Box::new(cancellation),
+                            cleanup: Box::new(cleanup),
+                        },
+                    },
+                    None => cancellation,
+                };
+                return Err(self.observed_failure(error, &source, &destination).await);
+            }
+            match decision {
+                MoveConflictDecision::Skip => {
+                    if let Some(prepared) = self.prepared.take()
+                        && let Err(error) = prepared.pending.abort().await
+                    {
+                        let error = OperationError::location("discard prepared move", error);
+                        return Err(self.observed_failure(error, &source, &destination).await);
+                    }
+                    self.skipped_entries += 1;
+                    self.next_entry += 1;
+                }
+                MoveConflictDecision::Replace => {
+                    if let Some(prepared) = self.prepared.take() {
+                        self.publish_prepared(
+                            &source,
+                            &destination,
+                            prepared,
+                            ExistingEntryPolicy::Replace,
+                        )
+                        .await?;
+                    } else {
+                        self.move_current(
+                            &source,
+                            &destination,
+                            ConflictPolicy::Replace,
+                            cancellation,
+                            &mut progress,
+                        )
+                        .await?;
+                    }
+                }
+            }
+        }
+
+        while self.next_entry < self.request.entries.len() {
+            if source.identity() == destination.identity() {
+                let entry = &self.request.entries[self.next_entry];
+                let entries = match source.list().await {
+                    Ok(entries) => entries,
+                    Err(error) => {
+                        let error = OperationError::location("check move identity", error);
+                        return Err(self.observed_failure(error, &source, &destination).await);
+                    }
+                };
+                if entries.iter().any(|candidate| {
+                    candidate.id() == &entry.entry && candidate.name() == entry.destination_name
+                }) {
+                    self.completed_entries += 1;
+                    self.next_entry += 1;
+                    continue;
+                }
+            }
+            match self
+                .move_current(
+                    &source,
+                    &destination,
+                    ConflictPolicy::Fail,
+                    cancellation,
+                    &mut progress,
+                )
+                .await
+            {
+                Ok(()) => {}
+                Err(failure) if matches!(failure.error(), OperationError::Conflict) => {
+                    let source_refresh = refresh(&source).await;
+                    let destination_refresh = refresh(&destination).await;
+                    return match (source_refresh, destination_refresh) {
+                        (Ok(source), Ok(destination)) => Ok(MoveStep::Paused(MovePause {
+                            workflow: self,
+                            source,
+                            destination,
+                        })),
+                        (source, destination) => {
+                            let (source, source_error) = refresh_observation(source);
+                            let (destination, destination_error) = refresh_observation(destination);
+                            Err(self.failure_with_observations(
+                                None,
+                                source,
+                                source_error,
+                                destination,
+                                destination_error,
+                            ))
+                        }
+                    };
+                }
+                Err(failure) => return Err(failure),
+            }
+        }
+
+        let source = refresh(&source).await;
+        let destination = refresh(&destination).await;
+        let (source, source_error) = refresh_observation(source);
+        let (destination, destination_error) = refresh_observation(destination);
+        if source_error.is_some() || destination_error.is_some() {
+            return Err(self.failure_with_observations(
+                None,
+                source,
+                source_error,
+                destination,
+                destination_error,
+            ));
+        }
+        Ok(MoveStep::Completed(MoveCompletion {
+            completed_entries: self.completed_entries,
+            skipped_entries: self.skipped_entries,
+            source: source.expect("successful source refresh"),
+            destination: destination.expect("successful destination refresh"),
+        }))
+    }
+
+    async fn move_current<F>(
+        &mut self,
+        source: &RuntimeSession,
+        destination: &RuntimeSession,
+        conflict: ConflictPolicy,
+        cancellation: &CancellationToken,
+        progress: &mut F,
+    ) -> Result<(), MoveFailure>
+    where
+        F: FnMut(MoveProgress),
+    {
+        if conflict == ConflictPolicy::Fail {
+            return self
+                .move_current_preserving_transfer(source, destination, cancellation, progress)
+                .await;
+        }
+        let entry = self.request.entries[self.next_entry].clone();
+        let progress_entry = entry.entry.clone();
+        let outcome = self
+            .operation
+            .engine
+            .move_entry(
+                source,
+                &entry.entry,
+                destination,
+                &entry.destination_name,
+                conflict,
+                self.request.confirmation,
+                cancellation,
+                |update| {
+                    progress(MoveProgress {
+                        entry: progress_entry.clone(),
+                        progress: update,
+                    });
+                },
+            )
+            .await;
+        match outcome {
+            Ok(CopyOutcome::Copied) => {
+                self.completed_entries += 1;
+                self.next_entry += 1;
+                Ok(())
+            }
+            Ok(CopyOutcome::Skipped) => {
+                self.skipped_entries += 1;
+                self.next_entry += 1;
+                Ok(())
+            }
+            Err(error) => {
+                if matches!(error, OperationError::Conflict) {
+                    return Err(self.failure(error, None, None));
+                }
+                let source_refresh = refresh(source).await;
+                let destination_refresh = refresh(destination).await;
+                let (source, source_error) = refresh_observation(source_refresh);
+                let (destination, destination_error) = refresh_observation(destination_refresh);
+                Err(self.failure_with_observations(
+                    Some(error),
+                    source,
+                    source_error,
+                    destination,
+                    destination_error,
+                ))
+            }
+        }
+    }
+
+    async fn move_current_preserving_transfer<F>(
+        &mut self,
+        source: &RuntimeSession,
+        destination: &RuntimeSession,
+        cancellation: &CancellationToken,
+        progress: &mut F,
+    ) -> Result<(), MoveFailure>
+    where
+        F: FnMut(MoveProgress),
+    {
+        let entry = self.request.entries[self.next_entry].clone();
+        if let Err(error) = self
+            .operation
+            .engine
+            .require_capability(destination, Mutation::WriteFile)
+        {
+            return Err(self.observed_failure(error, source, destination).await);
+        }
+        let metadata = match source.inspect(&entry.entry).await {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                let error = OperationError::location("inspect source", error);
+                return Err(self.observed_failure(error, source, destination).await);
+            }
+        };
+        if metadata.kind() != EntryKind::File {
+            let error = OperationError::UnsupportedEntryKind(metadata.kind());
+            return Err(self.observed_failure(error, source, destination).await);
+        }
+        let destination_entries = match destination.list().await {
+            Ok(entries) => entries,
+            Err(error) => {
+                let error = OperationError::location("check destination conflict", error);
+                return Err(self.observed_failure(error, source, destination).await);
+            }
+        };
+        if destination_entries
+            .iter()
+            .any(|candidate| candidate.name() == entry.destination_name)
+        {
+            return Err(self.failure(OperationError::Conflict, None, None));
+        }
+        if let Err(error) = self.operation.engine.require_not_cancelled(cancellation) {
+            return Err(self.observed_failure(error, source, destination).await);
+        }
+        let mut reader = match source.open_read(&entry.entry).await {
+            Ok(reader) => reader,
+            Err(error) => {
+                let error = OperationError::location("open source", error);
+                return Err(self.observed_failure(error, source, destination).await);
+            }
+        };
+        let mut pending = match destination.begin_write(&entry.destination_name).await {
+            Ok(pending) => pending,
+            Err(error) => {
+                let error = OperationError::location("create temporary output", error);
+                return Err(self.observed_failure(error, source, destination).await);
+            }
+        };
+        let progress_entry = entry.entry.clone();
+        let transfer = async {
+            let mut buffer = vec![0; self.operation.engine.config.buffer_size];
+            let mut transferred = 0_u64;
+            loop {
+                if cancellation.is_cancelled() {
+                    return Err(OperationError::Cancelled);
+                }
+                let read = reader
+                    .read(&mut buffer)
+                    .await
+                    .map_err(|error| OperationError::io("read source", error))?;
+                if read == 0 {
+                    break;
+                }
+                pending
+                    .writer()
+                    .write_all(&buffer[..read])
+                    .await
+                    .map_err(|error| OperationError::io("write temporary output", error))?;
+                transferred += read as u64;
+                progress(MoveProgress {
+                    entry: progress_entry.clone(),
+                    progress: Progress {
+                        bytes_transferred: transferred,
+                        total_bytes: metadata.len(),
+                    },
+                });
+            }
+            if transferred != metadata.len() {
+                return Err(OperationError::VerificationFailed {
+                    expected: metadata.len(),
+                    actual: transferred,
+                });
+            }
+            Ok(transferred)
+        }
+        .await;
+        let transferred = match transfer {
+            Ok(transferred) => transferred,
+            Err(error) => {
+                let error = match pending.abort().await {
+                    Ok(()) => error,
+                    Err(cleanup) => OperationError::Cleanup {
+                        operation: Box::new(error),
+                        cleanup: Box::new(cleanup),
+                    },
+                };
+                return Err(self.observed_failure(error, source, destination).await);
+            }
+        };
+        let prepared = PreparedMove {
+            pending,
+            transferred,
+        };
+        self.publish_prepared(source, destination, prepared, ExistingEntryPolicy::Fail)
+            .await
+    }
+
+    async fn publish_prepared(
+        &mut self,
+        source: &RuntimeSession,
+        destination: &RuntimeSession,
+        prepared: PreparedMove,
+        policy: ExistingEntryPolicy,
+    ) -> Result<(), MoveFailure> {
+        let transferred = prepared.transferred;
+        let publish = match prepared.pending.commit(policy).await {
+            Ok(publish) => publish,
+            Err(error) => {
+                let error = OperationError::location("publish output", error);
+                return Err(self.observed_failure(error, source, destination).await);
+            }
+        };
+        let output = match publish {
+            PublishOutcome::Published(output) => output,
+            PublishOutcome::Conflict { pending, .. } => {
+                self.prepared = Some(PreparedMove {
+                    pending,
+                    transferred,
+                });
+                return Err(self.failure(OperationError::Conflict, None, None));
+            }
+        };
+        let output_metadata = destination
+            .inspect(output.id())
+            .await
+            .map_err(|error| OperationError::location("verify output", error));
+        let output_metadata = match output_metadata {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                let error = clean_up_committed_output(destination, output.id(), error).await;
+                return Err(self.observed_failure(error, source, destination).await);
+            }
+        };
+        if output_metadata.len() != transferred {
+            let verification = OperationError::VerificationFailed {
+                expected: transferred,
+                actual: output_metadata.len(),
+            };
+            let error = clean_up_committed_output(destination, output.id(), verification).await;
+            return Err(self.observed_failure(error, source, destination).await);
+        }
+        let entry = self.request.entries[self.next_entry].clone();
+        if let Err(error) = source.delete(&entry.entry).await {
+            let error = OperationError::location("delete source after copy", error);
+            return Err(self.observed_failure(error, source, destination).await);
+        }
+        self.completed_entries += 1;
+        self.next_entry += 1;
+        Ok(())
+    }
+
+    async fn observed_failure(
+        &self,
+        error: OperationError,
+        source: &RuntimeSession,
+        destination: &RuntimeSession,
+    ) -> MoveFailure {
+        let source_refresh = refresh(source).await;
+        let destination_refresh = refresh(destination).await;
+        let (source, source_error) = refresh_observation(source_refresh);
+        let (destination, destination_error) = refresh_observation(destination_refresh);
+        self.failure_with_observations(
+            Some(error),
+            source,
+            source_error,
+            destination,
+            destination_error,
+        )
+    }
+
+    fn failure(
+        &self,
+        error: OperationError,
+        source: Option<LocationRefresh>,
+        destination: Option<LocationRefresh>,
+    ) -> MoveFailure {
+        self.failure_with_observations(Some(error), source, None, destination, None)
+    }
+
+    fn failure_with_observations(
+        &self,
+        operation_error: Option<OperationError>,
+        source: Option<LocationRefresh>,
+        source_refresh_error: Option<OperationError>,
+        destination: Option<LocationRefresh>,
+        destination_refresh_error: Option<OperationError>,
+    ) -> MoveFailure {
+        MoveFailure {
+            operation_error,
+            completed_entries: self.completed_entries,
+            skipped_entries: self.skipped_entries,
+            entry: self.request.entries.get(self.next_entry).cloned(),
+            source,
+            source_refresh_error,
+            destination,
+            destination_refresh_error,
         }
     }
 }
@@ -636,16 +1371,26 @@ impl OperationEngine {
             .map_err(|source| OperationError::location("publish output", source))?;
         let output = match publish {
             PublishOutcome::Published(output) => output,
-            PublishOutcome::Conflict(existing) => {
+            PublishOutcome::Conflict { existing, pending } => {
                 return match conflict {
-                    ConflictPolicy::Fail => Err(OperationError::Conflict),
-                    ConflictPolicy::Skip => Ok(CopyOutcome::Skipped),
+                    ConflictPolicy::Fail => {
+                        Err(abort_conflicting_output(pending, OperationError::Conflict).await)
+                    }
+                    ConflictPolicy::Skip => {
+                        pending.abort().await.map_err(|source| {
+                            OperationError::location("discard conflicting output", source)
+                        })?;
+                        Ok(CopyOutcome::Skipped)
+                    }
                     ConflictPolicy::Replace if existing.kind() != EntryKind::File => {
-                        Err(OperationError::Conflict)
+                        Err(abort_conflicting_output(pending, OperationError::Conflict).await)
                     }
                     ConflictPolicy::Replace => {
-                        self.require_confirmation(confirmation)?;
-                        unreachable!("confirmed replacement publishes through the replace policy")
+                        let operation = self
+                            .require_confirmation(confirmation)
+                            .err()
+                            .unwrap_or(OperationError::Conflict);
+                        Err(abort_conflicting_output(pending, operation).await)
                     }
                 };
             }
@@ -719,6 +1464,22 @@ async fn clean_up_committed_output<D: LocationSession>(
     }
 }
 
+async fn abort_conflicting_output<E>(
+    pending: Box<dyn PendingWrite<Error = E>>,
+    operation: OperationError,
+) -> OperationError
+where
+    E: Error + Send + Sync + 'static,
+{
+    match pending.abort().await {
+        Ok(()) => operation,
+        Err(cleanup) => OperationError::Cleanup {
+            operation: Box::new(operation),
+            cleanup: Box::new(cleanup),
+        },
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CopyOutcome {
     Copied,
@@ -734,6 +1495,7 @@ pub enum RenameOutcome {
 #[derive(Debug)]
 pub enum OperationError {
     InvalidBufferSize,
+    InvalidMoveRequest,
     UnsupportedCapability(Mutation),
     UnsupportedEntryKind(EntryKind),
     ConfirmationRequired,
@@ -775,6 +1537,9 @@ impl fmt::Display for OperationError {
         match self {
             Self::InvalidBufferSize => {
                 formatter.write_str("operation buffer size must be non-zero")
+            }
+            Self::InvalidMoveRequest => {
+                formatter.write_str("move requires entries from exactly one source location")
             }
             Self::UnsupportedCapability(mutation) => {
                 write!(formatter, "location does not support {mutation:?}")

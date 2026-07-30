@@ -26,12 +26,21 @@ pub enum ExistingEntryPolicy {
     Replace,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PublishOutcome {
+pub enum PublishOutcome<E>
+where
+    E: Error + Send + Sync + 'static,
+{
     Published(Entry),
-    Conflict(Entry),
+    Conflict {
+        existing: Entry,
+        pending: Box<dyn PendingWrite<Error = E>>,
+    },
 }
 
+/// A staged output that owns its unpublished resources.
+///
+/// Implementations must discard unpublished resources when dropped. [`PendingWrite::abort`]
+/// additionally reports cleanup failures when the caller can await them.
 pub trait PendingWrite: Send {
     type Error: Error + Send + Sync + 'static;
 
@@ -39,7 +48,7 @@ pub trait PendingWrite: Send {
     fn commit(
         self: Box<Self>,
         existing: ExistingEntryPolicy,
-    ) -> SessionFuture<'static, PublishOutcome, Self::Error>;
+    ) -> SessionFuture<'static, PublishOutcome<Self::Error>, Self::Error>;
     fn abort(self: Box<Self>) -> SessionFuture<'static, (), Self::Error>;
 }
 

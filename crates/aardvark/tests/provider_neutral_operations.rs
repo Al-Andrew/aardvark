@@ -323,6 +323,12 @@ struct MemoryPendingWrite {
     name: OsString,
 }
 
+impl Drop for MemoryPendingWrite {
+    fn drop(&mut self) {
+        self.state.lock().unwrap().staged.clear();
+    }
+}
+
 impl PendingWrite for MemoryPendingWrite {
     type Error = FakeError;
 
@@ -334,12 +340,12 @@ impl PendingWrite for MemoryPendingWrite {
     fn commit(
         self: Box<Self>,
         existing: ExistingEntryPolicy,
-    ) -> SessionFuture<'static, PublishOutcome, Self::Error> {
+    ) -> SessionFuture<'static, PublishOutcome<Self::Error>, Self::Error> {
         Box::pin(async move {
             let key = self.name.to_string_lossy().as_bytes().to_vec();
             let entry = self
                 .factory
-                .entry_from_bytes(&self.identity, key, self.name, EntryKind::File)
+                .entry_from_bytes(&self.identity, key, self.name.clone(), EntryKind::File)
                 .map_err(|_| FakeError("invalid identity"))?;
             let mut state = self.state.lock().unwrap();
             if existing == ExistingEntryPolicy::Fail
@@ -355,19 +361,26 @@ impl PendingWrite for MemoryPendingWrite {
                     .expect("conflict was found")
                     .0
                     .clone();
-                return Ok(PublishOutcome::Conflict(conflict));
+                drop(state);
+                return Ok(PublishOutcome::Conflict {
+                    existing: conflict,
+                    pending: self,
+                });
             }
             let contents = std::mem::take(&mut state.staged);
             state
                 .files
                 .insert(entry.id().clone(), (entry.clone(), contents));
+            drop(state);
             Ok(PublishOutcome::Published(entry))
         })
     }
 
     fn abort(self: Box<Self>) -> SessionFuture<'static, (), Self::Error> {
         Box::pin(async move {
-            self.state.lock().unwrap().staged.clear();
+            {
+                self.state.lock().unwrap().staged.clear();
+            }
             Ok(())
         })
     }

@@ -278,21 +278,19 @@ impl PendingWrite for LocalPendingWrite {
     fn commit(
         mut self: Box<Self>,
         existing: ExistingEntryPolicy,
-    ) -> SessionFuture<'static, PublishOutcome, Self::Error> {
+    ) -> SessionFuture<'static, PublishOutcome<Self::Error>, Self::Error> {
         Box::pin(async move {
-            let mut file = self
-                .file
-                .take()
-                .expect("pending local write has not been finalized");
-            tokio::io::AsyncWriteExt::flush(&mut file)
-                .await
-                .map_err(|source| {
-                    LocalLocationError::io("flush temporary output", &self.temporary, source)
+            if let Some(mut file) = self.file.take() {
+                tokio::io::AsyncWriteExt::flush(&mut file)
+                    .await
+                    .map_err(|source| {
+                        LocalLocationError::io("flush temporary output", &self.temporary, source)
+                    })?;
+                file.sync_all().await.map_err(|source| {
+                    LocalLocationError::io("sync temporary output", &self.temporary, source)
                 })?;
-            file.sync_all().await.map_err(|source| {
-                LocalLocationError::io("sync temporary output", &self.temporary, source)
-            })?;
-            drop(file);
+                drop(file);
+            }
 
             if existing == ExistingEntryPolicy::Fail {
                 match fs::hard_link(&self.temporary, &self.destination).await {
@@ -306,7 +304,11 @@ impl PendingWrite for LocalPendingWrite {
                         })?;
                     }
                     Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
-                        return self.conflict_outcome().await;
+                        let existing = self.conflict_entry().await?;
+                        return Ok(PublishOutcome::Conflict {
+                            existing,
+                            pending: self,
+                        });
                     }
                     Err(source) => {
                         return Err(LocalLocationError::io(
@@ -322,7 +324,10 @@ impl PendingWrite for LocalPendingWrite {
                 })? {
                     let conflict = self.conflict_entry().await?;
                     if conflict.kind() != EntryKind::File {
-                        return Ok(PublishOutcome::Conflict(conflict));
+                        return Ok(PublishOutcome::Conflict {
+                            existing: conflict,
+                            pending: self,
+                        });
                     }
                     if cfg!(windows) {
                         fs::remove_file(&self.destination).await.map_err(|source| {
@@ -374,10 +379,6 @@ impl PendingWrite for LocalPendingWrite {
 }
 
 impl LocalPendingWrite {
-    async fn conflict_outcome(&self) -> Result<PublishOutcome, LocalLocationError> {
-        self.conflict_entry().await.map(PublishOutcome::Conflict)
-    }
-
     async fn conflict_entry(&self) -> Result<Entry, LocalLocationError> {
         let metadata = fs::symlink_metadata(&self.destination)
             .await

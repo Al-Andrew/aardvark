@@ -520,7 +520,7 @@ impl PendingWrite for MemoryPendingWrite {
     fn commit(
         self: Box<Self>,
         existing: ExistingEntryPolicy,
-    ) -> SessionFuture<'static, PublishOutcome, Self::Error> {
+    ) -> SessionFuture<'static, PublishOutcome<Self::Error>, Self::Error> {
         Box::pin(async move {
             let mut state = self
                 .adapter
@@ -542,7 +542,11 @@ impl PendingWrite for MemoryPendingWrite {
                     .clone();
                 if existing == ExistingEntryPolicy::Fail || existing_entry.kind() != EntryKind::File
                 {
-                    return Ok(PublishOutcome::Conflict(existing_entry));
+                    drop(state);
+                    return Ok(PublishOutcome::Conflict {
+                        existing: existing_entry,
+                        pending: self,
+                    });
                 }
                 directory.entries.remove(&conflict);
             }
