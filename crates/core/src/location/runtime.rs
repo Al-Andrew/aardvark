@@ -1,4 +1,11 @@
-use std::{collections::HashMap, error::Error, ffi::OsStr, fmt, path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    error::Error,
+    ffi::OsStr,
+    fmt,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use super::{
     Capabilities, Entry, EntryId, EntryMetadata, EntryReader, ExistingEntryPolicy, LocationId,
@@ -13,6 +20,44 @@ pub trait LocationAdapter: Send + Sync + 'static {
         location: &LocationId,
         entry: &EntryId,
     ) -> Result<RuntimeSession, RuntimeError>;
+
+    fn project_external_entry(
+        &self,
+        _location: &LocationId,
+        _entry: &EntryId,
+    ) -> Result<Option<ExternalEntry>, RuntimeError> {
+        Ok(None)
+    }
+
+    fn supports_external_entry(&self, _entry: &ExternalEntry) -> bool {
+        false
+    }
+
+    fn open_external_entry(&self, _entry: ExternalEntry) -> Result<RuntimeSession, RuntimeError> {
+        Err(RuntimeError::UnsupportedEntry)
+    }
+}
+
+pub struct ExternalEntry {
+    identity: EntryId,
+    local_path: Option<PathBuf>,
+}
+
+impl ExternalEntry {
+    pub fn local_file(identity: EntryId, path: PathBuf) -> Self {
+        Self {
+            identity,
+            local_path: Some(path),
+        }
+    }
+
+    pub fn identity(&self) -> &EntryId {
+        &self.identity
+    }
+
+    pub fn local_path(&self) -> Option<&Path> {
+        self.local_path.as_deref()
+    }
 }
 
 #[derive(Clone)]
@@ -66,7 +111,10 @@ impl LocationRuntime {
     }
 
     pub fn resolve(&self, location: &LocationId) -> Result<RuntimeSession, RuntimeError> {
-        self.adapter(location.provider())?.resolve(location)
+        let owner = self.adapter(location.provider())?.clone();
+        owner
+            .resolve(location)
+            .map(|session| self.decorate(session, owner))
     }
 
     pub fn open_local(&self, path: impl AsRef<Path>) -> Result<RuntimeSession, RuntimeError> {
@@ -86,13 +134,34 @@ impl LocationRuntime {
                 actual_provider: entry.location().provider().as_str().to_owned(),
             });
         }
-        self.adapter(location.provider())?
+        let owner = self.adapter(location.provider())?.clone();
+        if let Some(external) = owner.project_external_entry(location, entry)? {
+            for adapter in self.adapters.values() {
+                if !Arc::ptr_eq(adapter, &owner) && adapter.supports_external_entry(&external) {
+                    return adapter
+                        .open_external_entry(external)
+                        .map(|session| self.decorate(session, Arc::clone(adapter)));
+                }
+            }
+        }
+        owner
             .open_entry(location, entry)
+            .map(|session| self.decorate(session, owner))
     }
 
-    fn adapter(&self, provider: &ProviderId) -> Result<&dyn LocationAdapter, RuntimeError> {
+    fn decorate(&self, session: RuntimeSession, owner: Arc<dyn LocationAdapter>) -> RuntimeSession {
+        RuntimeSession {
+            inner: Box::new(BrowsableSession {
+                session,
+                owner,
+                adapters: self.adapters.values().cloned().collect(),
+            }),
+        }
+    }
+
+    fn adapter(&self, provider: &ProviderId) -> Result<&Arc<dyn LocationAdapter>, RuntimeError> {
         if let Some(adapter) = self.adapters.get(provider) {
-            return Ok(adapter.as_ref());
+            return Ok(adapter);
         }
         if self
             .adapters
@@ -125,11 +194,21 @@ pub enum RuntimeError {
         expected_provider: String,
         actual_provider: String,
     },
+    UnsupportedEntry,
     Adapter {
         provider: String,
         operation: &'static str,
+        classification: Option<AdapterFailureKind>,
         source: Box<dyn Error + Send + Sync>,
     },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AdapterFailureKind {
+    CorruptData,
+    ResourceLimit,
+    UnsupportedFormat,
+    Io,
 }
 
 impl RuntimeError {
@@ -141,7 +220,29 @@ impl RuntimeError {
         Self::Adapter {
             provider: provider.into(),
             operation,
+            classification: None,
             source: Box::new(source),
+        }
+    }
+
+    pub fn classified_adapter(
+        provider: impl Into<String>,
+        operation: &'static str,
+        classification: AdapterFailureKind,
+        source: impl Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::Adapter {
+            provider: provider.into(),
+            operation,
+            classification: Some(classification),
+            source: Box::new(source),
+        }
+    }
+
+    pub fn classification(&self) -> Option<AdapterFailureKind> {
+        match self {
+            Self::Adapter { classification, .. } => *classification,
+            _ => None,
         }
     }
 }
@@ -172,6 +273,7 @@ impl fmt::Display for RuntimeError {
                 formatter,
                 "entry belongs to provider '{actual_provider}', not '{expected_provider}'"
             ),
+            Self::UnsupportedEntry => formatter.write_str("entry cannot be opened as a location"),
             Self::Adapter {
                 provider,
                 operation,
@@ -211,6 +313,15 @@ impl RuntimeSession {
     {
         Self {
             inner: Box::new(ErasedSession(session)),
+        }
+    }
+
+    pub fn from_runtime<S>(session: S) -> Self
+    where
+        S: LocationSession<Error = RuntimeError> + Send + Sync + 'static,
+    {
+        Self {
+            inner: Box::new(session),
         }
     }
 }
@@ -264,6 +375,79 @@ impl LocationSession for RuntimeSession {
 
     fn delete<'a>(&'a self, entry: &'a EntryId) -> SessionFuture<'a, (), Self::Error> {
         self.inner.delete(entry)
+    }
+}
+
+struct BrowsableSession {
+    session: RuntimeSession,
+    owner: Arc<dyn LocationAdapter>,
+    adapters: Vec<Arc<dyn LocationAdapter>>,
+}
+
+impl LocationSession for BrowsableSession {
+    type Error = RuntimeError;
+
+    fn identity(&self) -> &LocationId {
+        self.session.identity()
+    }
+
+    fn display_name(&self) -> &OsStr {
+        self.session.display_name()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.session.capabilities()
+    }
+
+    fn list(&self) -> SessionFuture<'_, Vec<Entry>, Self::Error> {
+        Box::pin(async move {
+            let mut entries = self.session.list().await?;
+            for entry in &mut entries {
+                let external = self
+                    .owner
+                    .project_external_entry(entry.id().location(), entry.id())?;
+                if external.as_ref().is_some_and(|external| {
+                    self.adapters
+                        .iter()
+                        .any(|adapter| adapter.supports_external_entry(external))
+                }) {
+                    entry.mark_browsable();
+                }
+            }
+            Ok(entries)
+        })
+    }
+
+    fn inspect<'a>(&'a self, entry: &'a EntryId) -> SessionFuture<'a, EntryMetadata, Self::Error> {
+        self.session.inspect(entry)
+    }
+
+    fn open_read<'a>(&'a self, entry: &'a EntryId) -> SessionFuture<'a, EntryReader, Self::Error> {
+        self.session.open_read(entry)
+    }
+
+    fn begin_write<'a>(
+        &'a self,
+        name: &'a OsStr,
+    ) -> SessionFuture<'a, Box<dyn PendingWrite<Error = Self::Error>>, Self::Error> {
+        self.session.begin_write(name)
+    }
+
+    fn create_directory<'a>(&'a self, name: &'a OsStr) -> SessionFuture<'a, Entry, Self::Error> {
+        self.session.create_directory(name)
+    }
+
+    fn rename<'a>(
+        &'a self,
+        entry: &'a EntryId,
+        new_name: &'a OsStr,
+        existing: ExistingEntryPolicy,
+    ) -> SessionFuture<'a, Entry, Self::Error> {
+        self.session.rename(entry, new_name, existing)
+    }
+
+    fn delete<'a>(&'a self, entry: &'a EntryId) -> SessionFuture<'a, (), Self::Error> {
+        self.session.delete(entry)
     }
 }
 
@@ -443,5 +627,21 @@ impl LocationAdapter for LocalAdapter {
             .open_entry(entry)
             .map(RuntimeSession::new)
             .map_err(|error| RuntimeError::adapter("local", "open entry", error))
+    }
+
+    fn project_external_entry(
+        &self,
+        location: &LocationId,
+        entry: &EntryId,
+    ) -> Result<Option<ExternalEntry>, RuntimeError> {
+        let source = LocalLocation::from_identity(location)
+            .map_err(|error| RuntimeError::adapter("local", "resolve external entry", error))?;
+        let child = source
+            .open_entry(entry)
+            .map_err(|error| RuntimeError::adapter("local", "resolve external entry", error))?;
+        Ok(Some(ExternalEntry::local_file(
+            entry.clone(),
+            child.root().to_owned(),
+        )))
     }
 }

@@ -15,7 +15,10 @@ pub mod local;
 pub mod memory;
 mod runtime;
 
-pub use runtime::{LocationAdapter, LocationRuntime, RuntimeError, RuntimeSession};
+pub use runtime::{
+    AdapterFailureKind, ExternalEntry, LocationAdapter, LocationRuntime, RuntimeError,
+    RuntimeSession,
+};
 
 pub type SessionFuture<'a, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
 pub type EntryReader = Pin<Box<dyn AsyncRead + Send>>;
@@ -216,6 +219,7 @@ impl IdentityFactory {
             },
             name,
             kind,
+            browsable: kind == EntryKind::Directory,
         })
     }
 
@@ -277,6 +281,7 @@ pub struct Entry {
     id: EntryId,
     name: OsString,
     kind: EntryKind,
+    browsable: bool,
 }
 
 impl Entry {
@@ -290,6 +295,14 @@ impl Entry {
 
     pub fn kind(&self) -> EntryKind {
         self.kind
+    }
+
+    pub fn is_browsable(&self) -> bool {
+        self.browsable
+    }
+
+    pub(super) fn mark_browsable(&mut self) {
+        self.browsable = true;
     }
 }
 

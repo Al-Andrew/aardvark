@@ -1192,10 +1192,7 @@ impl ApplicationState {
     fn navigate(&mut self) -> Vec<Effect> {
         let panel_id = self.active_panel;
         let panel = self.panel(panel_id);
-        let Some(entry) = panel
-            .cursor_entry()
-            .filter(|entry| entry.kind() == EntryKind::Directory)
-        else {
+        let Some(entry) = panel.cursor_entry().filter(|entry| entry.is_browsable()) else {
             return Vec::new();
         };
         let from = panel.location.id.clone();
