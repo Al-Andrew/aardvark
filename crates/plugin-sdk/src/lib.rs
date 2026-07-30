@@ -755,7 +755,6 @@ pub mod typed {
     }
 
     impl Request {
-        #[cfg(any(test, feature = "contract-test-support"))]
         pub(crate) fn to_raw(&self) -> Result<RawRequest, PluginError> {
             preflight_request(self)?;
             let (kind, mut fields) = match self {
@@ -873,7 +872,6 @@ pub mod typed {
             Ok(payload)
         }
 
-        #[cfg(any(test, feature = "contract-test-support"))]
         pub(crate) fn from_raw(request: &Request, payload: Vec<u8>) -> Result<Self, PluginError> {
             enforce_payload_limit(payload.len())?;
             match request {
@@ -932,7 +930,6 @@ pub mod typed {
         wire::encode(&fields)
     }
 
-    #[cfg(any(test, feature = "contract-test-support"))]
     fn preflight_request(request: &Request) -> Result<(), PluginError> {
         let mut size = PayloadSize::new();
         match request {
@@ -1041,7 +1038,6 @@ pub mod typed {
             self.finish()
         }
 
-        #[cfg(any(test, feature = "contract-test-support"))]
         fn add_connection(&mut self, connection: &LocationConnection) -> Result<(), PluginError> {
             if connection.host.is_empty() {
                 return Err(PluginError::invalid("host is empty"));
@@ -1076,7 +1072,6 @@ pub mod typed {
         )
     }
 
-    #[cfg(any(test, feature = "contract-test-support"))]
     fn decode_archive_entries(payload: &[u8]) -> Result<Vec<ArchiveEntry>, PluginError> {
         let fields = wire::decode(payload)?;
         if !fields.len().is_multiple_of(3) {
@@ -1108,7 +1103,6 @@ pub mod typed {
             .collect()
     }
 
-    #[cfg(any(test, feature = "contract-test-support"))]
     fn encode_location_request(
         request: &LocationRequest,
     ) -> Result<(OperationKind, Vec<Vec<u8>>), PluginError> {
@@ -1178,7 +1172,6 @@ pub mod typed {
         Ok((kind, fields))
     }
 
-    #[cfg(any(test, feature = "contract-test-support"))]
     fn encode_connection(connection: &LocationConnection) -> Result<Vec<Vec<u8>>, PluginError> {
         if connection.host.is_empty() {
             return Err(PluginError::invalid("host is empty"));
@@ -1269,7 +1262,6 @@ pub mod typed {
             .map_err(|_| PluginError::invalid(format!("{name} is not UTF-8")))
     }
 
-    #[cfg(any(test, feature = "contract-test-support"))]
     fn command_bytes(value: &str, name: &str) -> Result<Vec<u8>, PluginError> {
         validate_command(value, name)?;
         Ok(value.as_bytes().to_vec())
@@ -1288,7 +1280,6 @@ pub mod typed {
         Ok(value.into())
     }
 
-    #[cfg(any(test, feature = "contract-test-support"))]
     fn remote_bytes(value: &str, name: &str) -> Result<Vec<u8>, PluginError> {
         command_bytes(value, name)
     }
@@ -1307,7 +1298,6 @@ pub mod typed {
         }
     }
 
-    #[cfg(any(test, feature = "contract-test-support"))]
     fn require_fields(
         fields: &[&[u8]],
         expected: usize,
@@ -1550,14 +1540,11 @@ pub mod typed {
     }
 }
 
-/// Helpers for black-box ABI conformance tests.
-///
-/// This feature-gated module is not part of the plugin authoring interface.
-#[cfg(feature = "contract-test-support")]
-pub mod contract_test {
+/// Host-side typed translation for invoking a native plugin.
+pub mod client {
     use aardvark_plugin_api::OperationKind;
 
-    use super::{PluginError, typed, wire};
+    use super::{PluginError, typed};
 
     pub struct EncodedRequest {
         pub kind: OperationKind,
@@ -1579,6 +1566,13 @@ pub mod contract_test {
     ) -> Result<typed::OperationResult, PluginError> {
         typed::OperationResult::from_raw(request, payload)
     }
+}
+
+/// Helpers for black-box ABI conformance tests.
+#[cfg(feature = "contract-test-support")]
+pub mod contract_test {
+    pub use super::client::{EncodedRequest, decode_result, encode_request};
+    use super::{PluginError, wire};
 
     pub fn encode_fields(fields: &[&[u8]]) -> Result<Vec<u8>, PluginError> {
         wire::encode(fields)
