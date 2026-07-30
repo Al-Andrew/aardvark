@@ -2,6 +2,8 @@ use std::{
     error::Error,
     ffi::{OsStr, OsString},
     fmt,
+    future::Future,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -71,6 +73,192 @@ pub struct Progress {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OperationEvent {
     Completed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileOperationKind {
+    Copy,
+    Move,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileOperationEntry {
+    id: EntryId,
+    name: OsString,
+}
+
+impl FileOperationEntry {
+    pub fn new(id: EntryId, name: impl Into<OsString>) -> Self {
+        Self {
+            id,
+            name: name.into(),
+        }
+    }
+
+    pub fn id(&self) -> &EntryId {
+        &self.id
+    }
+
+    pub fn name(&self) -> &OsStr {
+        &self.name
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileOperationRequest {
+    kind: FileOperationKind,
+    destination: LocationId,
+    entries: Vec<FileOperationEntry>,
+}
+
+impl FileOperationRequest {
+    pub fn new(
+        kind: FileOperationKind,
+        entries: Vec<FileOperationEntry>,
+        destination: LocationId,
+    ) -> Self {
+        Self {
+            kind,
+            destination,
+            entries,
+        }
+    }
+
+    pub fn kind(&self) -> FileOperationKind {
+        self.kind
+    }
+
+    pub fn destination(&self) -> &LocationId {
+        &self.destination
+    }
+
+    pub fn entries(&self) -> &[FileOperationEntry] {
+        &self.entries
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FileOperationPrompt {
+    ConfirmMove { entries: usize },
+    ResolveConflict { name: OsString },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileOperationDecision {
+    Confirm,
+    Skip,
+    Cancel,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileOperationFailureKind {
+    Conflict,
+    Cancelled,
+    Unsupported,
+    Verification,
+    UnknownProvider,
+    MismatchedProviderIdentity,
+    Io,
+}
+
+#[derive(Clone, Debug)]
+pub struct FileOperationFailure {
+    kind: FileOperationFailureKind,
+    summary: String,
+    entry: FileOperationEntry,
+    destination: LocationId,
+    source_name: OsString,
+    destination_name: OsString,
+    error: Arc<OperationError>,
+    source_refresh_error: Option<Arc<OperationError>>,
+    destination_refresh_error: Option<Arc<OperationError>>,
+}
+
+impl FileOperationFailure {
+    pub fn kind(&self) -> FileOperationFailureKind {
+        self.kind
+    }
+
+    pub fn summary(&self) -> &str {
+        &self.summary
+    }
+
+    pub fn entry(&self) -> &FileOperationEntry {
+        &self.entry
+    }
+
+    pub fn destination(&self) -> &LocationId {
+        &self.destination
+    }
+
+    pub fn source_name(&self) -> &OsStr {
+        &self.source_name
+    }
+
+    pub fn source_location_name(&self) -> &OsStr {
+        self.source_name()
+    }
+
+    pub fn destination_name(&self) -> &OsStr {
+        &self.destination_name
+    }
+
+    pub fn destination_location_name(&self) -> &OsStr {
+        self.destination_name()
+    }
+
+    pub fn destination_entry_name(&self) -> &OsStr {
+        self.entry.name()
+    }
+
+    pub fn error(&self) -> &OperationError {
+        &self.error
+    }
+
+    pub fn source_refresh_error(&self) -> Option<&OperationError> {
+        self.source_refresh_error.as_deref()
+    }
+
+    pub fn destination_refresh_error(&self) -> Option<&OperationError> {
+        self.destination_refresh_error.as_deref()
+    }
+}
+
+impl fmt::Display for FileOperationFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.summary)
+    }
+}
+
+impl Error for FileOperationFailure {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.error.as_ref())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum FileOperationUpdate {
+    Prompt(FileOperationPrompt),
+    Progress {
+        entry: EntryId,
+        progress: Progress,
+    },
+    Completed {
+        source: LocationRefresh,
+        destination: LocationRefresh,
+        skipped: usize,
+    },
+    Failed(FileOperationFailure),
+    Cancelled,
+}
+
+pub trait FileOperationInteraction {
+    fn update(&mut self, update: FileOperationUpdate);
+
+    fn decide<'a>(
+        &'a mut self,
+        prompt: &'a FileOperationPrompt,
+    ) -> Pin<Box<dyn Future<Output = FileOperationDecision> + Send + 'a>>;
 }
 
 #[derive(Clone, Debug)]
@@ -459,6 +647,22 @@ struct PreparedMove {
     transferred: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConflictResolution {
+    Replace,
+    Skip,
+    Cancel,
+}
+
+struct LifecycleFailureDetails {
+    operation_error: Option<OperationError>,
+    source: Option<LocationRefresh>,
+    destination: Option<LocationRefresh>,
+    source_refresh_error: Option<OperationError>,
+    destination_refresh_error: Option<OperationError>,
+    transfer_completed: bool,
+}
+
 impl fmt::Debug for PreparedMove {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -480,6 +684,378 @@ impl FileOperation {
             runtime,
             engine: OperationEngine::new(config)?,
         })
+    }
+
+    /// Runs a complete user-facing file-operation lifecycle.
+    ///
+    /// Confirmation, conflict resolution, and resumption remain inside this
+    /// module. Callers only present updates and return the user's decision.
+    pub async fn run<I>(
+        &self,
+        request: &FileOperationRequest,
+        cancellation: &CancellationToken,
+        interaction: &mut I,
+    ) where
+        I: FileOperationInteraction,
+    {
+        if request.entries.is_empty()
+            || request
+                .entries
+                .iter()
+                .any(|entry| entry.id.location() != request.entries[0].id.location())
+        {
+            let Some(entry) = request.entries.first().cloned() else {
+                return;
+            };
+            interaction.update(FileOperationUpdate::Failed(self.lifecycle_failure(
+                request,
+                entry,
+                LifecycleFailureDetails {
+                    operation_error: Some(OperationError::InvalidMoveRequest),
+                    source: None,
+                    destination: None,
+                    source_refresh_error: None,
+                    destination_refresh_error: None,
+                    transfer_completed: false,
+                },
+            )));
+            return;
+        }
+
+        if request.entries[0].id.location() == &request.destination {
+            interaction.update(FileOperationUpdate::Failed(self.lifecycle_failure(
+                request,
+                request.entries[0].clone(),
+                LifecycleFailureDetails {
+                    operation_error: Some(OperationError::Conflict),
+                    source: None,
+                    destination: None,
+                    source_refresh_error: None,
+                    destination_refresh_error: None,
+                    transfer_completed: false,
+                },
+            )));
+            return;
+        }
+
+        if request.kind == FileOperationKind::Move
+            && self.engine.config.destructive_confirmation == ConfirmationPolicy::Require
+        {
+            let prompt = FileOperationPrompt::ConfirmMove {
+                entries: request.entries.len(),
+            };
+            interaction.update(FileOperationUpdate::Prompt(prompt.clone()));
+            if interaction.decide(&prompt).await != FileOperationDecision::Confirm {
+                interaction.update(FileOperationUpdate::Cancelled);
+                return;
+            }
+        }
+
+        match request.kind {
+            FileOperationKind::Copy => {
+                self.run_copy_lifecycle(request, cancellation, interaction)
+                    .await;
+            }
+            FileOperationKind::Move => {
+                self.run_move_lifecycle(request, cancellation, interaction)
+                    .await;
+            }
+        }
+    }
+
+    async fn run_copy_lifecycle<I>(
+        &self,
+        request: &FileOperationRequest,
+        cancellation: &CancellationToken,
+        interaction: &mut I,
+    ) where
+        I: FileOperationInteraction,
+    {
+        let mut skipped = 0;
+        let mut latest_refresh = None;
+        for entry in &request.entries {
+            let mut conflict = ConflictPolicy::Fail;
+            loop {
+                let progress_entry = entry.id.clone();
+                let copy = CopyRequest::new(
+                    entry.id.clone(),
+                    request.destination.clone(),
+                    &entry.name,
+                    conflict,
+                    if conflict == ConflictPolicy::Replace {
+                        Confirmation::Confirmed
+                    } else {
+                        Confirmation::NotConfirmed
+                    },
+                );
+                match self
+                    .copy(&copy, cancellation, |progress| {
+                        interaction.update(FileOperationUpdate::Progress {
+                            entry: progress_entry.clone(),
+                            progress,
+                        });
+                    })
+                    .await
+                {
+                    Ok(outcome) => {
+                        if outcome.disposition == CopyDisposition::Skipped {
+                            skipped += 1;
+                        }
+                        latest_refresh = Some((outcome.source, outcome.destination));
+                        break;
+                    }
+                    Err(failure)
+                        if matches!(failure.error(), OperationError::Conflict)
+                            && conflict == ConflictPolicy::Fail =>
+                    {
+                        conflict = match Self::resolve_conflict(&entry.name, interaction).await {
+                            ConflictResolution::Replace => ConflictPolicy::Replace,
+                            ConflictResolution::Skip => ConflictPolicy::Skip,
+                            ConflictResolution::Cancel => {
+                                interaction.update(FileOperationUpdate::Cancelled);
+                                return;
+                            }
+                        };
+                    }
+                    Err(failure) if matches!(failure.error(), OperationError::Cancelled) => {
+                        interaction.update(FileOperationUpdate::Cancelled);
+                        return;
+                    }
+                    Err(failure) => {
+                        let source = failure.source.clone();
+                        let destination = failure.destination.clone();
+                        let transfer_completed = failure.transfer_completed;
+                        let FileCopyFailure {
+                            operation_error,
+                            source_refresh_error,
+                            destination_refresh_error,
+                            ..
+                        } = failure;
+                        interaction.update(FileOperationUpdate::Failed(self.lifecycle_failure(
+                            request,
+                            entry.clone(),
+                            LifecycleFailureDetails {
+                                operation_error,
+                                source,
+                                destination,
+                                source_refresh_error,
+                                destination_refresh_error,
+                                transfer_completed,
+                            },
+                        )));
+                        return;
+                    }
+                }
+            }
+        }
+        if cancellation.is_cancelled() {
+            interaction.update(FileOperationUpdate::Cancelled);
+        } else if let Some((source, destination)) = latest_refresh {
+            interaction.update(FileOperationUpdate::Completed {
+                source,
+                destination,
+                skipped,
+            });
+        }
+    }
+
+    async fn run_move_lifecycle<I>(
+        &self,
+        request: &FileOperationRequest,
+        cancellation: &CancellationToken,
+        interaction: &mut I,
+    ) where
+        I: FileOperationInteraction,
+    {
+        let move_request = MoveRequest::new(
+            request
+                .entries
+                .iter()
+                .map(|entry| MoveEntry::new(entry.id.clone(), &entry.name))
+                .collect(),
+            request.destination.clone(),
+            Confirmation::Confirmed,
+        );
+        let mut step = self
+            .move_entries(&move_request, cancellation, |update| {
+                interaction.update(FileOperationUpdate::Progress {
+                    entry: update.entry,
+                    progress: update.progress,
+                });
+            })
+            .await;
+        loop {
+            match step {
+                Ok(MoveStep::Completed(completion)) => {
+                    interaction.update(FileOperationUpdate::Completed {
+                        source: completion.source,
+                        destination: completion.destination,
+                        skipped: completion.skipped_entries,
+                    });
+                    return;
+                }
+                Ok(MoveStep::Paused(pause)) => {
+                    let decision =
+                        match Self::resolve_conflict(&pause.entry().destination_name, interaction)
+                            .await
+                        {
+                            ConflictResolution::Replace => MoveConflictDecision::Replace,
+                            ConflictResolution::Skip => MoveConflictDecision::Skip,
+                            ConflictResolution::Cancel => {
+                                interaction.update(FileOperationUpdate::Cancelled);
+                                return;
+                            }
+                        };
+                    step = pause
+                        .resume(decision, cancellation, |update| {
+                            interaction.update(FileOperationUpdate::Progress {
+                                entry: update.entry,
+                                progress: update.progress,
+                            });
+                        })
+                        .await;
+                }
+                Err(failure) if matches!(failure.error(), OperationError::Cancelled) => {
+                    interaction.update(FileOperationUpdate::Cancelled);
+                    return;
+                }
+                Err(failure) => {
+                    let transfer_completed = failure.operation_error.is_none();
+                    let entry = failure
+                        .entry
+                        .as_ref()
+                        .and_then(|failed| {
+                            request
+                                .entries
+                                .iter()
+                                .find(|entry| entry.id == failed.entry)
+                        })
+                        .cloned()
+                        .unwrap_or_else(|| request.entries[0].clone());
+                    let MoveFailure {
+                        operation_error,
+                        source_refresh_error,
+                        destination_refresh_error,
+                        source,
+                        destination,
+                        ..
+                    } = failure;
+                    interaction.update(FileOperationUpdate::Failed(self.lifecycle_failure(
+                        request,
+                        entry,
+                        LifecycleFailureDetails {
+                            operation_error,
+                            source,
+                            destination,
+                            source_refresh_error,
+                            destination_refresh_error,
+                            transfer_completed,
+                        },
+                    )));
+                    return;
+                }
+            }
+        }
+    }
+
+    fn lifecycle_failure(
+        &self,
+        request: &FileOperationRequest,
+        entry: FileOperationEntry,
+        details: LifecycleFailureDetails,
+    ) -> FileOperationFailure {
+        let LifecycleFailureDetails {
+            operation_error,
+            source,
+            destination,
+            source_refresh_error,
+            destination_refresh_error,
+            transfer_completed,
+        } = details;
+        let source_refreshed = source.is_some();
+        let destination_refreshed = destination.is_some();
+        let source_name = source.map_or_else(
+            || {
+                self.runtime
+                    .resolve(request.entries[0].id.location())
+                    .map_or_else(
+                        |_| OsString::from(request.entries[0].id.location().provider().as_str()),
+                        |session| session.display_name().to_owned(),
+                    )
+            },
+            |refresh| refresh.display_name,
+        );
+        let destination_name = destination.map_or_else(
+            || {
+                self.runtime.resolve(&request.destination).map_or_else(
+                    |_| OsString::from(request.destination.provider().as_str()),
+                    |session| session.display_name().to_owned(),
+                )
+            },
+            |refresh| refresh.display_name,
+        );
+        let summary = if request.entries[0].id.location() == &request.destination {
+            "source and destination panels show the same location".to_owned()
+        } else if transfer_completed {
+            match (source_refreshed, destination_refreshed) {
+                (false, false) => {
+                    "operation completed, but both panels failed to refresh".to_owned()
+                }
+                (false, true) => {
+                    "operation completed, but the source panel failed to refresh".to_owned()
+                }
+                (true, false) => {
+                    "operation completed, but the destination panel failed to refresh".to_owned()
+                }
+                (true, true) => unreachable!("a refresh failure left both observations"),
+            }
+        } else {
+            format!(
+                "could not {} '{}' from '{}' to '{}'",
+                match request.kind {
+                    FileOperationKind::Copy => "copy",
+                    FileOperationKind::Move => "move",
+                },
+                entry.name.to_string_lossy(),
+                source_name.to_string_lossy(),
+                destination_name.to_string_lossy(),
+            )
+        };
+        let operation_error = operation_error.map(Arc::new);
+        let source_refresh_error = source_refresh_error.map(Arc::new);
+        let destination_refresh_error = destination_refresh_error.map(Arc::new);
+        let error = operation_error
+            .as_ref()
+            .or(source_refresh_error.as_ref())
+            .or(destination_refresh_error.as_ref())
+            .expect("a lifecycle failure retains at least one cause")
+            .clone();
+        FileOperationFailure {
+            kind: file_operation_failure_kind(&error),
+            summary,
+            entry,
+            destination: request.destination.clone(),
+            source_name,
+            destination_name,
+            error,
+            source_refresh_error,
+            destination_refresh_error,
+        }
+    }
+
+    async fn resolve_conflict<I>(name: &OsStr, interaction: &mut I) -> ConflictResolution
+    where
+        I: FileOperationInteraction,
+    {
+        let prompt = FileOperationPrompt::ResolveConflict {
+            name: name.to_owned(),
+        };
+        interaction.update(FileOperationUpdate::Prompt(prompt.clone()));
+        match interaction.decide(&prompt).await {
+            FileOperationDecision::Confirm => ConflictResolution::Replace,
+            FileOperationDecision::Skip => ConflictResolution::Skip,
+            FileOperationDecision::Cancel => ConflictResolution::Cancel,
+        }
     }
 
     pub async fn copy<F>(
@@ -615,6 +1191,44 @@ impl FileOperation {
         }
         .advance(None, cancellation, progress)
         .await
+    }
+}
+
+fn file_operation_failure_kind(error: &OperationError) -> FileOperationFailureKind {
+    match error {
+        OperationError::Conflict | OperationError::ConfirmationRequired => {
+            FileOperationFailureKind::Conflict
+        }
+        OperationError::Cancelled => FileOperationFailureKind::Cancelled,
+        OperationError::UnsupportedCapability(_) | OperationError::UnsupportedEntryKind(_) => {
+            FileOperationFailureKind::Unsupported
+        }
+        OperationError::VerificationFailed { .. } => FileOperationFailureKind::Verification,
+        OperationError::Location { source, .. }
+            if source.downcast_ref::<RuntimeError>().is_some_and(|error| {
+                matches!(
+                    error,
+                    RuntimeError::UnknownProvider { .. }
+                        | RuntimeError::MismatchedProviderIdentity { .. }
+                )
+            }) =>
+        {
+            match source
+                .downcast_ref::<RuntimeError>()
+                .expect("guard checked the runtime error")
+            {
+                RuntimeError::UnknownProvider { .. } => FileOperationFailureKind::UnknownProvider,
+                RuntimeError::MismatchedProviderIdentity { .. } => {
+                    FileOperationFailureKind::MismatchedProviderIdentity
+                }
+                _ => FileOperationFailureKind::Io,
+            }
+        }
+        OperationError::InvalidBufferSize
+        | OperationError::InvalidMoveRequest
+        | OperationError::Io { .. }
+        | OperationError::Location { .. }
+        | OperationError::Cleanup { .. } => FileOperationFailureKind::Io,
     }
 }
 
@@ -1020,7 +1634,7 @@ impl MoveWorkflow {
     }
 
     async fn observed_failure(
-        &self,
+        &mut self,
         error: OperationError,
         source: &RuntimeSession,
         destination: &RuntimeSession,

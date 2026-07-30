@@ -647,8 +647,9 @@ impl Error for KeymapError {
 #[cfg(test)]
 mod tests {
     use aardvark_core::{
-        application::{LocationSnapshot, PanelId},
+        application::{Effect, LocationSnapshot, OperationToken, PanelId},
         location::{EntryKind, IdentityFactory},
+        operation::{FileOperationDecision, FileOperationPrompt, FileOperationUpdate},
     };
 
     use super::*;
@@ -670,6 +671,22 @@ mod tests {
                 .collect(),
         )
         .unwrap()
+    }
+
+    fn start_move_prompt(application: &mut ApplicationState) -> OperationToken {
+        application.handle_event(Event::Command(Command::ToggleSelection));
+        let effects = application.handle_event(Event::Command(Command::MoveSelected));
+        let [Effect::RunOperation(request)] = effects.as_slice() else {
+            panic!("move did not start");
+        };
+        let token = request.token();
+        application.handle_event(Event::OperationUpdate {
+            token,
+            update: FileOperationUpdate::Prompt(FileOperationPrompt::ConfirmMove {
+                entries: request.request().entries().len(),
+            }),
+        });
+        token
     }
 
     #[test]
@@ -895,8 +912,7 @@ mod tests {
             snapshot("left", &[("file", EntryKind::File)]),
             snapshot("right", &[]),
         );
-        application.handle_event(Event::Command(Command::ToggleSelection));
-        application.handle_event(Event::Command(Command::MoveSelected));
+        start_move_prompt(&mut application);
         application.handle_event(Event::Command(Command::FocusShell));
         let terminal = TerminalStateEngine::new(GridSize::new(20, 4)).snapshot();
 
@@ -1098,8 +1114,7 @@ mod tests {
             snapshot("left", &[("same", EntryKind::File)]),
             snapshot("right", &[("same", EntryKind::File)]),
         );
-        application.handle_event(Event::Command(Command::ToggleSelection));
-        application.handle_event(Event::Command(Command::MoveSelected));
+        let token = start_move_prompt(&mut application);
         application.handle_event(Event::Command(Command::FocusShell));
         let terminal = TerminalStateEngine::new(GridSize::new(20, 4)).snapshot();
 
@@ -1126,8 +1141,17 @@ mod tests {
                 &terminal,
                 None,
             ),
-            InputDispatch::Effects(Vec::new())
+            InputDispatch::Effects(vec![Effect::RespondToOperation {
+                token,
+                decision: FileOperationDecision::Confirm,
+            }])
         );
+        application.handle_event(Event::OperationUpdate {
+            token,
+            update: FileOperationUpdate::Prompt(FileOperationPrompt::ResolveConflict {
+                name: "same".into(),
+            }),
+        });
         assert!(matches!(
             application.operation(),
             Some(OperationStatus::Prompt(OperationPrompt::ResolveConflicts {
@@ -1143,7 +1167,13 @@ mod tests {
         ) else {
             panic!("active conflict prompt did not handle the skip command");
         };
-        assert!(matches!(effects.as_slice(), [Effect::RunOperation(_)]));
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::RespondToOperation {
+                token: effect_token,
+                decision: FileOperationDecision::Skip,
+            }] if *effect_token == token
+        ));
     }
 
     #[test]
@@ -1155,8 +1185,7 @@ mod tests {
             snapshot("left", &[("file", EntryKind::File)]),
             snapshot("right", &[]),
         );
-        application.handle_event(Event::Command(Command::ToggleSelection));
-        application.handle_event(Event::Command(Command::MoveSelected));
+        start_move_prompt(&mut application);
         application.handle_event(Event::Command(Command::FocusShell));
         let terminal = TerminalStateEngine::new(GridSize::new(20, 4)).snapshot();
 

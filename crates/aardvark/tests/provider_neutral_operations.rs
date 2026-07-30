@@ -1,7 +1,9 @@
 use std::{
     collections::HashMap,
     ffi::{OsStr, OsString},
-    fmt, io,
+    fmt,
+    future::Future,
+    io,
     pin::Pin,
     sync::{
         Arc, Mutex,
@@ -19,8 +21,9 @@ use aardvark_core::{
         PendingWrite, ProviderId, PublishOutcome, RuntimeError, RuntimeSession, SessionFuture,
     },
     operation::{
-        CancellationToken, Confirmation, ConfirmationPolicy, ConflictPolicy, CopyRequest,
-        FileOperation, OperationConfig,
+        CancellationToken, ConfirmationPolicy, FileOperation, FileOperationDecision,
+        FileOperationEntry, FileOperationInteraction, FileOperationKind, FileOperationPrompt,
+        FileOperationRequest, FileOperationUpdate, OperationConfig,
     },
 };
 use tokio::{
@@ -389,7 +392,7 @@ impl PendingWrite for MemoryPendingWrite {
 fn select_first(
     application: &mut ApplicationState,
     command: Command,
-) -> aardvark_core::application::FileOperationRequest {
+) -> aardvark_core::application::FileOperationExecution {
     application.handle_event(Event::Command(Command::ToggleSelection));
     let effects = application.handle_event(Event::Command(command));
     let [Effect::RunOperation(request)] = effects.as_slice() else {
@@ -406,12 +409,13 @@ async fn fake_cross_provider_move_executes_through_the_provider_neutral_seam() {
     let mut application =
         ApplicationState::new(source.snapshot().await, destination.snapshot().await);
     application.handle_event(Event::Command(Command::ToggleSelection));
-    application.handle_event(Event::Command(Command::MoveSelected));
-    let effects = application.handle_event(Event::Command(Command::ConfirmOperation));
+    let effects = application.handle_event(Event::Command(Command::MoveSelected));
     let [Effect::RunOperation(request)] = effects.as_slice() else {
         panic!("move did not start");
     };
     let (sender, mut receiver) = mpsc::unbounded_channel();
+    let (decisions, decision_receiver) = mpsc::unbounded_channel();
+    decisions.send(FileOperationDecision::Confirm).unwrap();
 
     let runtime = operation_runtime(&source, &destination);
     execute_file_operation(
@@ -419,6 +423,7 @@ async fn fake_cross_provider_move_executes_through_the_provider_neutral_seam() {
         request.clone(),
         CancellationToken::default(),
         sender.clone(),
+        decision_receiver,
     )
     .await;
     while let Ok(event) = receiver.try_recv() {
@@ -444,13 +449,15 @@ async fn multi_entry_move_resumes_after_a_runtime_conflict_without_replaying_com
     application.handle_event(Event::Command(Command::ToggleSelection));
     application.handle_event(Event::Command(Command::CursorDown));
     application.handle_event(Event::Command(Command::ToggleSelection));
-    application.handle_event(Event::Command(Command::MoveSelected));
-    let effects = application.handle_event(Event::Command(Command::ConfirmOperation));
+    let effects = application.handle_event(Event::Command(Command::MoveSelected));
     let [Effect::RunOperation(initial)] = effects.as_slice() else {
         panic!("move did not start");
     };
     destination.insert_file("bravo.txt", b"runtime conflict");
     let (sender, mut receiver) = mpsc::unbounded_channel();
+    let (decisions, decision_receiver) = mpsc::unbounded_channel();
+    decisions.send(FileOperationDecision::Confirm).unwrap();
+    decisions.send(FileOperationDecision::Confirm).unwrap();
 
     let runtime = operation_runtime(&source, &destination);
     execute_file_operation(
@@ -458,31 +465,12 @@ async fn multi_entry_move_resumes_after_a_runtime_conflict_without_replaying_com
         initial.clone(),
         CancellationToken::default(),
         sender.clone(),
+        decision_receiver,
     )
     .await;
     while let Ok(event) = receiver.try_recv() {
         application.handle_event(event);
     }
-    assert!(!source.contains("alpha.txt"));
-    assert!(source.contains("bravo.txt"));
-
-    let effects = application.handle_event(Event::Command(Command::ConfirmOperation));
-    let [Effect::RunOperation(resumed)] = effects.as_slice() else {
-        panic!("conflict resolution did not resume");
-    };
-    assert_eq!(resumed.entries().len(), 1);
-    assert_eq!(resumed.entries()[0].name(), OsStr::new("bravo.txt"));
-    execute_file_operation(
-        &runtime,
-        resumed.clone(),
-        CancellationToken::default(),
-        sender.clone(),
-    )
-    .await;
-    while let Ok(event) = receiver.try_recv() {
-        application.handle_event(event);
-    }
-
     assert!(!source.contains("alpha.txt"));
     assert!(!source.contains("bravo.txt"));
     assert!(destination.contains("alpha.txt"));
@@ -505,9 +493,17 @@ async fn cancellation_cleans_staged_output_and_application_input_remains_respons
         ApplicationState::new(source.snapshot().await, destination.snapshot().await);
     let request = select_first(&mut application, Command::CopySelected);
     let (sender, mut receiver) = mpsc::unbounded_channel();
+    let (_decisions, decision_receiver) = mpsc::unbounded_channel();
 
     let runtime = operation_runtime(&source, &destination);
-    execute_file_operation(&runtime, request, cancellation, sender.clone()).await;
+    execute_file_operation(
+        &runtime,
+        request,
+        cancellation,
+        sender.clone(),
+        decision_receiver,
+    )
+    .await;
     application.handle_event(Event::Command(Command::CursorDown));
     while let Ok(event) = receiver.try_recv() {
         application.handle_event(event);
@@ -537,6 +533,7 @@ async fn refresh_failures_retain_both_provider_display_names() {
     let request = select_first(&mut application, Command::CopySelected);
     source.fail_future_listings();
     let (sender, mut receiver) = mpsc::unbounded_channel();
+    let (_decisions, decision_receiver) = mpsc::unbounded_channel();
 
     let runtime = operation_runtime(&source, &destination);
     execute_file_operation(
@@ -544,6 +541,7 @@ async fn refresh_failures_retain_both_provider_display_names() {
         request,
         CancellationToken::default(),
         sender.clone(),
+        decision_receiver,
     )
     .await;
     while let Ok(event) = receiver.try_recv() {
@@ -572,11 +570,36 @@ fn operation_runtime(source: &MemoryLocation, destination: &MemoryLocation) -> L
         .unwrap()
 }
 
+struct RefreshFailureInteraction {
+    source: MemoryLocation,
+    destination: MemoryLocation,
+    injected: bool,
+    updates: Vec<FileOperationUpdate>,
+}
+
+impl FileOperationInteraction for RefreshFailureInteraction {
+    fn update(&mut self, update: FileOperationUpdate) {
+        if !self.injected && matches!(update, FileOperationUpdate::Progress { .. }) {
+            self.source.fail_future_listings();
+            self.destination.fail_future_listings();
+            self.injected = true;
+        }
+        self.updates.push(update);
+    }
+
+    fn decide<'a>(
+        &'a mut self,
+        _prompt: &'a FileOperationPrompt,
+    ) -> Pin<Box<dyn Future<Output = FileOperationDecision> + Send + 'a>> {
+        Box::pin(async { panic!("refresh failure workflow did not expect a prompt") })
+    }
+}
+
 #[tokio::test]
-async fn file_operation_preserves_both_post_transfer_refresh_failures() {
+async fn lifecycle_failure_preserves_both_post_transfer_refresh_causes_and_identities() {
     let source =
-        MemoryLocation::new("dual-refresh-source", "Source").with_file("source.txt", b"contents");
-    let destination = MemoryLocation::new("dual-refresh-destination", "Destination");
+        MemoryLocation::new("lifecycle-refresh-source", "Source").with_file("source.txt", b"data");
+    let destination = MemoryLocation::new("lifecycle-refresh-destination", "Destination");
     let runtime = operation_runtime(&source, &destination);
     let entry = runtime
         .resolve(&source.identity)
@@ -585,45 +608,50 @@ async fn file_operation_preserves_both_post_transfer_refresh_failures() {
         .await
         .unwrap()
         .remove(0);
-    let request = CopyRequest::new(
-        entry.id().clone(),
+    let request = FileOperationRequest::new(
+        FileOperationKind::Copy,
+        vec![FileOperationEntry::new(entry.id().clone(), entry.name())],
         destination.identity.clone(),
-        "target.txt",
-        ConflictPolicy::Fail,
-        Confirmation::NotConfirmed,
     );
-    let refresh_source = source.clone();
-    let refresh_destination = destination.clone();
-    let mut injected = false;
+    let mut interaction = RefreshFailureInteraction {
+        source: source.clone(),
+        destination: destination.clone(),
+        injected: false,
+        updates: Vec::new(),
+    };
 
-    let failure = FileOperation::new(
+    FileOperation::new(
         runtime,
         OperationConfig::new(4, ConfirmationPolicy::NotRequired),
     )
     .unwrap()
-    .copy(&request, &CancellationToken::default(), move |_| {
-        if !injected {
-            refresh_source.fail_future_listings();
-            refresh_destination.fail_future_listings();
-            injected = true;
-        }
-    })
-    .await
-    .unwrap_err();
+    .run(&request, &CancellationToken::default(), &mut interaction)
+    .await;
 
-    assert!(failure.transfer_completed());
-    let source_refresh = failure.source_refresh_error().unwrap();
-    let destination_refresh = failure.destination_refresh_error().unwrap();
-    assert!(
-        std::error::Error::source(source_refresh)
-            .unwrap()
-            .to_string()
-            .contains("dual-refresh-source")
+    let Some(FileOperationUpdate::Failed(failure)) = interaction.updates.last() else {
+        panic!("lifecycle did not retain the refresh failure");
+    };
+    assert_eq!(failure.entry().id(), entry.id());
+    assert_eq!(failure.destination(), &destination.identity);
+    assert_eq!(failure.source_location_name(), OsStr::new("Source"));
+    assert_eq!(
+        failure.destination_location_name(),
+        OsStr::new("Destination")
+    );
+    assert_eq!(
+        failure.summary(),
+        "operation completed, but both panels failed to refresh"
     );
     assert!(
-        std::error::Error::source(destination_refresh)
+        std::error::Error::source(failure.source_refresh_error().unwrap())
             .unwrap()
             .to_string()
-            .contains("dual-refresh-destination")
+            .contains("lifecycle-refresh-source")
+    );
+    assert!(
+        std::error::Error::source(failure.destination_refresh_error().unwrap())
+            .unwrap()
+            .to_string()
+            .contains("lifecycle-refresh-destination")
     );
 }

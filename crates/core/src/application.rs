@@ -9,7 +9,11 @@ use std::{
 };
 
 use crate::location::{Entry, EntryId, EntryKind, LocationId};
-use crate::operation::{ConflictPolicy, Progress};
+use crate::operation::{
+    FileOperationDecision, FileOperationEntry, FileOperationFailure,
+    FileOperationPrompt as LifecyclePrompt, FileOperationUpdate, LocationRefresh, Progress,
+};
+pub use crate::operation::{FileOperationFailureKind as OperationFailureKind, FileOperationKind};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PanelId {
@@ -357,206 +361,28 @@ pub enum Event {
         token: NavigationToken,
         result: NavigationResult,
     },
-    OperationProgress {
+    OperationUpdate {
         token: OperationToken,
-        entry: EntryId,
-        progress: Progress,
-    },
-    OperationCompleted {
-        token: OperationToken,
-        source: LocationSnapshot,
-        destination: LocationSnapshot,
-        skipped: usize,
-    },
-    OperationFailed {
-        token: OperationToken,
-        failure: OperationFailure,
-    },
-    OperationCancelled {
-        token: OperationToken,
+        update: FileOperationUpdate,
     },
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct OperationToken(u64);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FileOperationKind {
-    Copy,
-    Move,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OperationEntry {
-    id: EntryId,
-    name: OsString,
-}
-
-impl OperationEntry {
-    pub fn id(&self) -> &EntryId {
-        &self.id
-    }
-
-    pub fn name(&self) -> &OsStr {
-        &self.name
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FileOperationRequest {
+pub struct FileOperationExecution {
     token: OperationToken,
-    kind: FileOperationKind,
-    source: LocationId,
-    source_name: OsString,
-    destination: LocationId,
-    destination_name: OsString,
-    entries: Vec<OperationEntry>,
-    conflict: ConflictPolicy,
+    request: crate::operation::FileOperationRequest,
 }
 
-impl FileOperationRequest {
+impl FileOperationExecution {
     pub fn token(&self) -> OperationToken {
         self.token
     }
 
-    pub fn kind(&self) -> FileOperationKind {
-        self.kind
-    }
-
-    pub fn source(&self) -> &LocationId {
-        &self.source
-    }
-
-    pub fn destination(&self) -> &LocationId {
-        &self.destination
-    }
-
-    pub fn source_name(&self) -> &OsStr {
-        &self.source_name
-    }
-
-    pub fn destination_name(&self) -> &OsStr {
-        &self.destination_name
-    }
-
-    pub fn entries(&self) -> &[OperationEntry] {
-        &self.entries
-    }
-
-    pub fn conflict(&self) -> ConflictPolicy {
-        self.conflict
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OperationFailureKind {
-    Conflict,
-    Cancelled,
-    Unsupported,
-    Verification,
-    UnknownProvider,
-    MismatchedProviderIdentity,
-    Io,
-}
-
-#[derive(Clone, Debug)]
-pub struct OperationFailure {
-    kind: OperationFailureKind,
-    summary: String,
-    source: EntryId,
-    destination: LocationId,
-    source_location_name: OsString,
-    destination_location_name: OsString,
-    destination_entry_name: OsString,
-    error: Option<Arc<dyn Error + Send + Sync>>,
-}
-
-impl OperationFailure {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        kind: OperationFailureKind,
-        summary: impl Into<String>,
-        source: EntryId,
-        destination: LocationId,
-        source_location_name: OsString,
-        destination_location_name: OsString,
-        destination_entry_name: OsString,
-    ) -> Self {
-        Self {
-            kind,
-            summary: summary.into(),
-            source,
-            destination,
-            source_location_name,
-            destination_location_name,
-            destination_entry_name,
-            error: None,
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn with_source(
-        kind: OperationFailureKind,
-        summary: impl Into<String>,
-        source: EntryId,
-        destination: LocationId,
-        source_location_name: OsString,
-        destination_location_name: OsString,
-        destination_entry_name: OsString,
-        error: impl Error + Send + Sync + 'static,
-    ) -> Self {
-        Self {
-            kind,
-            summary: summary.into(),
-            source,
-            destination,
-            source_location_name,
-            destination_location_name,
-            destination_entry_name,
-            error: Some(Arc::new(error)),
-        }
-    }
-
-    pub fn kind(&self) -> OperationFailureKind {
-        self.kind
-    }
-
-    pub fn summary(&self) -> &str {
-        &self.summary
-    }
-
-    pub fn source(&self) -> &EntryId {
-        &self.source
-    }
-
-    pub fn destination(&self) -> &LocationId {
-        &self.destination
-    }
-
-    pub fn source_location_name(&self) -> &OsStr {
-        &self.source_location_name
-    }
-
-    pub fn destination_location_name(&self) -> &OsStr {
-        &self.destination_location_name
-    }
-
-    pub fn destination_entry_name(&self) -> &OsStr {
-        &self.destination_entry_name
-    }
-}
-
-impl fmt::Display for OperationFailure {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.summary)
-    }
-}
-
-impl Error for OperationFailure {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        self.error
-            .as_deref()
-            .map(|source| source as &(dyn Error + 'static))
+    pub fn request(&self) -> &crate::operation::FileOperationRequest {
+        &self.request
     }
 }
 
@@ -606,7 +432,11 @@ pub enum Effect {
         panel: PanelId,
         location: LocationId,
     },
-    RunOperation(FileOperationRequest),
+    RunOperation(FileOperationExecution),
+    RespondToOperation {
+        token: OperationToken,
+        decision: FileOperationDecision,
+    },
     CancelOperation {
         token: OperationToken,
     },
@@ -618,6 +448,7 @@ impl Effect {
             Self::CancelNavigation { .. }
             | Self::SyncShellToPanel { .. }
             | Self::RunOperation(_)
+            | Self::RespondToOperation { .. }
             | Self::CancelOperation { .. } => None,
             Self::Navigate(request) => Some(request),
         }
@@ -629,6 +460,7 @@ impl Effect {
             Self::Navigate(_)
             | Self::SyncShellToPanel { .. }
             | Self::RunOperation(_)
+            | Self::RespondToOperation { .. }
             | Self::CancelOperation { .. } => None,
         }
     }
@@ -658,18 +490,39 @@ pub enum OperationStatus {
         destination_name: OsString,
         skipped: usize,
     },
-    Failed(OperationFailure),
+    Failed(FileOperationFailure),
     Cancelled,
 }
 
 #[derive(Clone, Debug)]
 struct PendingOperation {
-    request: FileOperationRequest,
+    execution: FileOperationExecution,
+    presentation: RunningOperationPresentation,
+}
+
+#[derive(Clone, Debug)]
+struct RunningOperationPresentation {
+    kind: FileOperationKind,
     source_name: OsString,
     destination_name: OsString,
-    confirmed: bool,
+    current_name: OsString,
     completed_entries: usize,
     total_entries: usize,
+    progress: Progress,
+}
+
+impl RunningOperationPresentation {
+    fn status(&self) -> OperationStatus {
+        OperationStatus::Running {
+            kind: self.kind,
+            source_name: self.source_name.clone(),
+            destination_name: self.destination_name.clone(),
+            current_name: self.current_name.clone(),
+            completed_entries: self.completed_entries,
+            total_entries: self.total_entries,
+            progress: self.progress,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -925,6 +778,15 @@ fn entry_kind_order(kind: EntryKind) -> u8 {
     }
 }
 
+fn snapshot_from_refresh(refresh: LocationRefresh) -> LocationSnapshot {
+    LocationSnapshot::new(
+        refresh.id().clone(),
+        refresh.display_name().to_owned(),
+        refresh.entries().to_vec(),
+    )
+    .expect("a runtime session refresh preserves entry identities")
+}
+
 #[derive(Clone, Debug)]
 pub struct ApplicationState {
     panels: [PanelModel; 2],
@@ -976,36 +838,8 @@ impl ApplicationState {
                 self.complete_navigation(token, result);
                 Vec::new()
             }
-            Event::OperationProgress {
-                token,
-                entry,
-                progress,
-            } => {
-                self.update_operation_progress(token, &entry, progress);
-                Vec::new()
-            }
-            Event::OperationCompleted {
-                token,
-                source,
-                destination,
-                skipped,
-            } => {
-                self.complete_operation(token, source, destination, skipped);
-                Vec::new()
-            }
-            Event::OperationFailed { token, failure } => {
-                self.fail_operation(token, failure);
-                Vec::new()
-            }
-            Event::OperationCancelled { token } => {
-                if self
-                    .pending_operation
-                    .as_ref()
-                    .is_some_and(|pending| pending.request.token == token)
-                {
-                    self.pending_operation = None;
-                    self.operation = Some(OperationStatus::Cancelled);
-                }
+            Event::OperationUpdate { token, update } => {
+                self.update_operation(token, update);
                 Vec::new()
             }
         }
@@ -1098,8 +932,8 @@ impl ApplicationState {
             }
             Command::CopySelected => self.prepare_operation(FileOperationKind::Copy),
             Command::MoveSelected => self.prepare_operation(FileOperationKind::Move),
-            Command::ConfirmOperation => self.confirm_operation(),
-            Command::SkipConflicts => self.resolve_conflicts(ConflictPolicy::Skip),
+            Command::ConfirmOperation => self.respond_to_operation(FileOperationDecision::Confirm),
+            Command::SkipConflicts => self.respond_to_operation(FileOperationDecision::Skip),
             Command::CancelOperation => self.cancel_operation(),
         }
     }
@@ -1153,161 +987,60 @@ impl ApplicationState {
                     .iter()
                     .find(|entry| entry.id() == id)
             })
-            .map(|entry| OperationEntry {
-                id: entry.id().clone(),
-                name: entry.name().to_owned(),
-            })
+            .map(|entry| FileOperationEntry::new(entry.id().clone(), entry.name()))
             .collect();
         if entries.is_empty() || entries.len() != entry_ids.len() {
             return Vec::new();
         }
-        let source_location = source.location.id.clone();
         let source_name = source.location.display_name.clone();
         let destination = self.panel(destination_panel);
         let destination_location = destination.location.id.clone();
         let destination_name = destination.location.display_name.clone();
-        if source_location == destination_location {
-            let entry = &entries[0];
-            self.operation = Some(OperationStatus::Failed(OperationFailure::new(
-                OperationFailureKind::Conflict,
-                "source and destination panels show the same location",
-                entry.id.clone(),
-                destination_location,
-                source_name,
-                destination_name,
-                entry.name.clone(),
-            )));
-            return Vec::new();
-        }
         let token = OperationToken(self.next_request_id);
         self.next_request_id += 1;
-        let request = FileOperationRequest {
-            token,
+        let request =
+            crate::operation::FileOperationRequest::new(kind, entries, destination_location);
+        let execution = FileOperationExecution { token, request };
+        let total_entries = execution.request.entries().len();
+        let current_name = execution
+            .request
+            .entries()
+            .first()
+            .map(|entry| entry.name().to_owned())
+            .unwrap_or_default();
+        let presentation = RunningOperationPresentation {
             kind,
-            source: source_location,
-            source_name: source_name.clone(),
-            destination: destination_location,
-            destination_name: destination_name.clone(),
-            entries,
-            conflict: ConflictPolicy::Fail,
-        };
-        let total_entries = request.entries.len();
-        let pending = PendingOperation {
-            request,
             source_name,
             destination_name,
-            confirmed: kind == FileOperationKind::Copy,
+            current_name,
             completed_entries: 0,
             total_entries,
-        };
-        self.pending_operation = Some(pending);
-        if kind == FileOperationKind::Move {
-            let entries = self
-                .pending_operation
-                .as_ref()
-                .expect("operation was just installed")
-                .request
-                .entries
-                .len();
-            self.operation = Some(OperationStatus::Prompt(OperationPrompt::ConfirmMove {
-                entries,
-            }));
-            Vec::new()
-        } else {
-            self.prompt_conflicts_or_start()
-        }
-    }
-
-    fn confirm_operation(&mut self) -> Vec<Effect> {
-        let Some(pending) = self.pending_operation.as_mut() else {
-            return Vec::new();
-        };
-        match self.operation {
-            Some(OperationStatus::Prompt(OperationPrompt::ConfirmMove { .. })) => {
-                pending.confirmed = true;
-                self.prompt_conflicts_or_start()
-            }
-            Some(OperationStatus::Prompt(OperationPrompt::ResolveConflicts { .. })) => {
-                self.resolve_conflicts(ConflictPolicy::Replace)
-            }
-            _ => Vec::new(),
-        }
-    }
-
-    fn prompt_conflicts_or_start(&mut self) -> Vec<Effect> {
-        let Some(pending) = self.pending_operation.as_ref() else {
-            return Vec::new();
-        };
-        if !pending.confirmed {
-            return Vec::new();
-        }
-        let destination_entries = &self
-            .panels
-            .iter()
-            .find(|panel| panel.location.id == pending.request.destination)
-            .expect("operation destination is a panel")
-            .location
-            .entries;
-        let names: Vec<_> = pending
-            .request
-            .entries
-            .iter()
-            .filter(|source| {
-                destination_entries
-                    .iter()
-                    .any(|destination| destination.name() == source.name())
-            })
-            .map(|entry| entry.name.clone())
-            .collect();
-        if names.is_empty() {
-            self.start_pending_operation()
-        } else {
-            self.operation = Some(OperationStatus::Prompt(OperationPrompt::ResolveConflicts {
-                names,
-            }));
-            Vec::new()
-        }
-    }
-
-    fn resolve_conflicts(&mut self, policy: ConflictPolicy) -> Vec<Effect> {
-        let Some(pending) = self.pending_operation.as_mut() else {
-            return Vec::new();
-        };
-        if !matches!(
-            self.operation,
-            Some(OperationStatus::Prompt(
-                OperationPrompt::ResolveConflicts { .. }
-            ))
-        ) {
-            return Vec::new();
-        }
-        pending.request.conflict = policy;
-        self.start_pending_operation()
-    }
-
-    fn start_pending_operation(&mut self) -> Vec<Effect> {
-        let Some(pending) = self.pending_operation.as_ref() else {
-            return Vec::new();
-        };
-        let request = pending.request.clone();
-        let current_name = request
-            .entries
-            .first()
-            .map(|entry| entry.name.clone())
-            .unwrap_or_default();
-        self.operation = Some(OperationStatus::Running {
-            kind: request.kind,
-            source_name: pending.source_name.clone(),
-            destination_name: pending.destination_name.clone(),
-            current_name,
-            completed_entries: pending.completed_entries,
-            total_entries: pending.total_entries,
             progress: Progress {
                 bytes_transferred: 0,
                 total_bytes: 0,
             },
-        });
-        vec![Effect::RunOperation(request)]
+        };
+        let pending = PendingOperation {
+            execution: execution.clone(),
+            presentation,
+        };
+        self.operation = Some(pending.presentation.status());
+        self.pending_operation = Some(pending);
+        vec![Effect::RunOperation(execution)]
+    }
+
+    fn respond_to_operation(&mut self, decision: FileOperationDecision) -> Vec<Effect> {
+        let Some(pending) = self.pending_operation.as_ref() else {
+            return Vec::new();
+        };
+        if !matches!(self.operation, Some(OperationStatus::Prompt(_))) {
+            return Vec::new();
+        }
+        self.operation = Some(pending.presentation.status());
+        vec![Effect::RespondToOperation {
+            token: pending.execution.token,
+            decision,
+        }]
     }
 
     fn cancel_operation(&mut self) -> Vec<Effect> {
@@ -1315,14 +1048,10 @@ impl ApplicationState {
             self.active_panel_mut().selected.clear();
             return Vec::new();
         };
-        let running = matches!(self.operation, Some(OperationStatus::Running { .. }));
         self.operation = Some(OperationStatus::Cancelled);
-        running
-            .then_some(Effect::CancelOperation {
-                token: pending.request.token,
-            })
-            .into_iter()
-            .collect()
+        vec![Effect::CancelOperation {
+            token: pending.execution.token,
+        }]
     }
 
     fn update_operation_progress(
@@ -1333,29 +1062,26 @@ impl ApplicationState {
     ) {
         let Some(pending) = self
             .pending_operation
-            .as_ref()
-            .filter(|pending| pending.request.token == token)
+            .as_mut()
+            .filter(|pending| pending.execution.token == token)
         else {
             return;
         };
         let Some(index) = pending
+            .execution
             .request
-            .entries
+            .entries()
             .iter()
-            .position(|candidate| &candidate.id == entry)
+            .position(|candidate| candidate.id() == entry)
         else {
             return;
         };
-        if let Some(OperationStatus::Running {
-            current_name,
-            completed_entries,
-            progress: shown_progress,
-            ..
-        }) = self.operation.as_mut()
-        {
-            *current_name = pending.request.entries[index].name.clone();
-            *completed_entries = pending.completed_entries + index;
-            *shown_progress = progress;
+        pending.presentation.current_name =
+            pending.execution.request.entries()[index].name().to_owned();
+        pending.presentation.completed_entries = index;
+        pending.presentation.progress = progress;
+        if matches!(self.operation, Some(OperationStatus::Running { .. })) {
+            self.operation = Some(pending.presentation.status());
         }
     }
 
@@ -1369,45 +1095,78 @@ impl ApplicationState {
         let Some(pending) = self
             .pending_operation
             .take()
-            .filter(|pending| pending.request.token == token)
+            .filter(|pending| pending.execution.token == token)
         else {
             return;
         };
         self.replace_snapshot(source);
         self.replace_snapshot(destination);
         self.operation = Some(OperationStatus::Completed {
-            kind: pending.request.kind,
-            source_name: pending.source_name,
-            destination_name: pending.destination_name,
+            kind: pending.presentation.kind,
+            source_name: pending.presentation.source_name,
+            destination_name: pending.presentation.destination_name,
             skipped,
         });
     }
 
-    fn fail_operation(&mut self, token: OperationToken, failure: OperationFailure) {
-        if failure.kind == OperationFailureKind::Conflict
-            && let Some(pending) = self.pending_operation.as_mut().filter(|pending| {
-                pending.request.token == token && pending.request.conflict == ConflictPolicy::Fail
-            })
-            && let Some(conflict_index) = pending
-                .request
-                .entries
-                .iter()
-                .position(|entry| entry.id == failure.source)
-        {
-            pending.completed_entries += conflict_index;
-            pending.request.entries.drain(..conflict_index);
-            self.operation = Some(OperationStatus::Prompt(OperationPrompt::ResolveConflicts {
-                names: vec![failure.destination_entry_name.clone()],
-            }));
-            return;
-        }
+    fn fail_operation(&mut self, token: OperationToken, failure: FileOperationFailure) {
         if self
             .pending_operation
             .as_ref()
-            .is_some_and(|pending| pending.request.token == token)
+            .is_some_and(|pending| pending.execution.token == token)
         {
             self.pending_operation = None;
             self.operation = Some(OperationStatus::Failed(failure));
+        }
+    }
+
+    fn update_operation(&mut self, token: OperationToken, update: FileOperationUpdate) {
+        if !self
+            .pending_operation
+            .as_ref()
+            .is_some_and(|pending| pending.execution.token == token)
+        {
+            return;
+        }
+        match update {
+            FileOperationUpdate::Prompt(LifecyclePrompt::ConfirmMove { entries }) => {
+                self.operation = Some(OperationStatus::Prompt(OperationPrompt::ConfirmMove {
+                    entries,
+                }));
+            }
+            FileOperationUpdate::Prompt(LifecyclePrompt::ResolveConflict { name }) => {
+                if let Some(pending) = self.pending_operation.as_mut()
+                    && let Some(index) = pending
+                        .execution
+                        .request
+                        .entries()
+                        .iter()
+                        .position(|entry| entry.name() == name)
+                {
+                    pending.presentation.current_name = name.clone();
+                    pending.presentation.completed_entries = index;
+                }
+                self.operation = Some(OperationStatus::Prompt(OperationPrompt::ResolveConflicts {
+                    names: vec![name],
+                }));
+            }
+            FileOperationUpdate::Progress { entry, progress } => {
+                self.update_operation_progress(token, &entry, progress);
+            }
+            FileOperationUpdate::Completed {
+                source,
+                destination,
+                skipped,
+            } => {
+                let source = snapshot_from_refresh(source);
+                let destination = snapshot_from_refresh(destination);
+                self.complete_operation(token, source, destination, skipped);
+            }
+            FileOperationUpdate::Failed(failure) => self.fail_operation(token, failure),
+            FileOperationUpdate::Cancelled => {
+                self.pending_operation = None;
+                self.operation = Some(OperationStatus::Cancelled);
+            }
         }
     }
 

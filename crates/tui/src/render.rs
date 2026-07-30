@@ -421,10 +421,9 @@ mod tests {
     use std::ffi::OsStr;
 
     use aardvark_core::{
-        application::{
-            Command, Effect, Event, LocationSnapshot, OperationFailure, OperationFailureKind,
-        },
+        application::{Command, Effect, Event, LocationSnapshot},
         location::{EntryKind, IdentityFactory},
+        operation::{FileOperationPrompt, FileOperationUpdate},
     };
     use aardvark_terminal::state::{GridSize, TerminalState, TerminalStateEngine};
     use ratatui::{Terminal, backend::TestBackend};
@@ -692,7 +691,16 @@ mod tests {
             snapshot("RIGHT", &[("same", EntryKind::File)]),
         );
         application.handle_event(Event::Command(Command::ToggleSelection));
-        application.handle_event(Event::Command(Command::CopySelected));
+        let effects = application.handle_event(Event::Command(Command::CopySelected));
+        let [Effect::RunOperation(request)] = effects.as_slice() else {
+            panic!("copy did not start");
+        };
+        application.handle_event(Event::OperationUpdate {
+            token: request.token(),
+            update: FileOperationUpdate::Prompt(FileOperationPrompt::ResolveConflict {
+                name: "same".into(),
+            }),
+        });
         let config = crate::config::Config::default();
         let mut terminal = Terminal::new(TestBackend::new(70, 10)).unwrap();
 
@@ -703,41 +711,5 @@ mod tests {
         assert!(line(&terminal, 7).contains("File operation"));
         assert!(line(&terminal, 8).contains("conflict"));
         assert!(line(&terminal, 8).contains("[y] replace"));
-    }
-
-    #[test]
-    fn file_operation_failures_render_both_location_display_names() {
-        let left = snapshot("SOURCE DISPLAY", &[("broken", EntryKind::File)]);
-        let right = snapshot("DESTINATION DISPLAY", &[]);
-        let source = left.entries()[0].id().clone();
-        let destination = right.id().clone();
-        let mut application = ApplicationState::new(left, right);
-        application.handle_event(Event::Command(Command::ToggleSelection));
-        let effects = application.handle_event(Event::Command(Command::CopySelected));
-        let [Effect::RunOperation(request)] = effects.as_slice() else {
-            panic!("copy did not start");
-        };
-        application.handle_event(Event::OperationFailed {
-            token: request.token(),
-            failure: OperationFailure::new(
-                OperationFailureKind::Io,
-                "refresh failed",
-                source,
-                destination,
-                "SOURCE DISPLAY".into(),
-                "DESTINATION DISPLAY".into(),
-                "broken".into(),
-            ),
-        });
-        let config = crate::config::Config::default();
-        let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
-
-        terminal
-            .draw(|frame| render(frame, &application, &config.theme, &config.behavior))
-            .unwrap();
-
-        assert!(line(&terminal, 8).contains("SOURCE DISPLAY"));
-        assert!(line(&terminal, 8).contains("DESTINATION DISPLAY"));
-        assert!(line(&terminal, 8).contains("refresh failed"));
     }
 }

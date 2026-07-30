@@ -1,13 +1,16 @@
-use std::{error::Error, ffi::OsStr};
+use std::ffi::OsStr;
 
 use aardvark::{execute_file_operation, execute_navigation, load_location_snapshot};
 use aardvark_core::{
     application::{
-        ApplicationState, Command, Effect, Event, FileOperationRequest, OperationFailure,
-        OperationFailureKind, OperationStatus, PanelId,
+        ApplicationState, Command, Effect, Event, FileOperationExecution, OperationFailureKind,
+        OperationStatus, PanelId,
     },
     location::{LocationRuntime, LocationSession, RuntimeError, memory::MemoryLocationAdapter},
-    operation::CancellationToken,
+    operation::{
+        CancellationToken, FileOperationDecision, FileOperationFailure, FileOperationUpdate,
+        OperationError,
+    },
 };
 use tokio::sync::mpsc;
 
@@ -63,21 +66,19 @@ async fn in_memory_navigation_and_move_cross_the_production_runtime_seam() {
     let mut application = ApplicationState::new(source_snapshot, destination_snapshot);
     application.handle_event(Event::Command(Command::CursorDown));
     application.handle_event(Event::Command(Command::ToggleSelection));
-    assert!(
-        application
-            .handle_event(Event::Command(Command::MoveSelected))
-            .is_empty()
-    );
-    let effects = application.handle_event(Event::Command(Command::ConfirmOperation));
+    let effects = application.handle_event(Event::Command(Command::MoveSelected));
     let [Effect::RunOperation(request)] = effects.as_slice() else {
-        panic!("confirmed move did not produce an effect");
+        panic!("move did not produce an effect");
     };
     let (sender, mut receiver) = mpsc::unbounded_channel();
+    let (decisions, decision_receiver) = mpsc::unbounded_channel();
+    decisions.send(FileOperationDecision::Confirm).unwrap();
     execute_file_operation(
         &runtime,
         request.clone(),
         CancellationToken::default(),
         sender,
+        decision_receiver,
     )
     .await;
     while let Ok(event) = receiver.try_recv() {
@@ -123,9 +124,12 @@ async fn file_operation_reports_an_unknown_source_provider_as_a_typed_failure() 
 
     assert_eq!(failure.kind(), OperationFailureKind::UnknownProvider);
     assert!(matches!(
-        Error::source(&failure)
-            .and_then(|source| source.downcast_ref::<RuntimeError>()),
-        Some(RuntimeError::UnknownProvider { provider }) if provider == "unknown-source"
+        failure.error(),
+        OperationError::Location { source, .. }
+            if matches!(
+                source.downcast_ref::<RuntimeError>(),
+                Some(RuntimeError::UnknownProvider { provider }) if provider == "unknown-source"
+            )
     ));
 }
 
@@ -152,16 +156,19 @@ async fn file_operation_reports_a_mismatched_source_provider_identity_as_a_typed
         OperationFailureKind::MismatchedProviderIdentity
     );
     assert!(matches!(
-        Error::source(&failure)
-            .and_then(|source| source.downcast_ref::<RuntimeError>()),
-        Some(RuntimeError::MismatchedProviderIdentity { provider }) if provider == "shared-name"
+        failure.error(),
+        OperationError::Location { source, .. }
+            if matches!(
+                source.downcast_ref::<RuntimeError>(),
+                Some(RuntimeError::MismatchedProviderIdentity { provider }) if provider == "shared-name"
+            )
     ));
 }
 
 async fn operation_request(
     source: &MemoryLocationAdapter,
     destination: &MemoryLocationAdapter,
-) -> FileOperationRequest {
+) -> FileOperationExecution {
     let fixture_runtime = LocationRuntime::new()
         .with_adapter(source.clone())
         .unwrap()
@@ -184,12 +191,23 @@ async fn operation_request(
 
 async fn execute_and_receive_failure(
     runtime: &LocationRuntime,
-    request: FileOperationRequest,
-) -> OperationFailure {
+    request: FileOperationExecution,
+) -> FileOperationFailure {
     let (sender, mut receiver) = mpsc::unbounded_channel();
-    execute_file_operation(runtime, request, CancellationToken::default(), sender).await;
+    let (_decisions, decision_receiver) = mpsc::unbounded_channel();
+    execute_file_operation(
+        runtime,
+        request,
+        CancellationToken::default(),
+        sender,
+        decision_receiver,
+    )
+    .await;
     match receiver.recv().await {
-        Some(Event::OperationFailed { failure, .. }) => failure,
+        Some(Event::OperationUpdate {
+            update: FileOperationUpdate::Failed(failure),
+            ..
+        }) => failure,
         other => panic!("expected operation failure, got {other:?}"),
     }
 }
