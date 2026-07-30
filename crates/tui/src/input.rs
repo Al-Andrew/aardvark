@@ -1,7 +1,8 @@
 use std::{collections::HashMap, error::Error, fmt, str::FromStr};
 
 use aardvark_core::application::{
-    ApplicationState, Command, CommandName, Effect, Event, FocusTarget,
+    ApplicationState, Command, CommandName, Effect, Event, FocusTarget, OperationPrompt,
+    OperationStatus,
 };
 use aardvark_terminal::{
     input::{
@@ -282,7 +283,7 @@ impl Keymap {
                     }
                     InputAction::Command(command)
                         if application.focus() == FocusTarget::Panel
-                            || is_global_command(&command) =>
+                            || is_global_command(application, &command) =>
                     {
                         let previous_focus = application.focus();
                         let dispatch = dispatch_command(application, command);
@@ -392,20 +393,30 @@ fn dispatch_command(application: &mut ApplicationState, command: Command) -> Inp
     }
 }
 
-fn is_global_command(command: &Command) -> bool {
-    matches!(
-        command,
+fn is_global_command(application: &ApplicationState, command: &Command) -> bool {
+    match command {
         Command::Quit
-            | Command::FocusShell
-            | Command::ToggleShellCollapsed
-            | Command::ToggleShellMaximized
-            | Command::GrowShell
-            | Command::ShrinkShell
-            | Command::SyncShellToPanel
-            | Command::ConfirmOperation
-            | Command::SkipConflicts
-            | Command::CancelOperation
-    )
+        | Command::FocusShell
+        | Command::ToggleShellCollapsed
+        | Command::ToggleShellMaximized
+        | Command::GrowShell
+        | Command::ShrinkShell
+        | Command::SyncShellToPanel
+        | Command::CancelOperation => true,
+        Command::ConfirmOperation => matches!(
+            application.operation(),
+            Some(OperationStatus::Prompt(
+                OperationPrompt::ConfirmMove { .. } | OperationPrompt::ResolveConflicts { .. }
+            ))
+        ),
+        Command::SkipConflicts => matches!(
+            application.operation(),
+            Some(OperationStatus::Prompt(
+                OperationPrompt::ResolveConflicts { .. }
+            ))
+        ),
+        _ => false,
+    }
 }
 
 fn bytes_dispatch(bytes: Vec<u8>) -> InputDispatch {
@@ -668,6 +679,7 @@ mod tests {
     fn shell_focus_routes_raw_input_while_global_commands_keep_precedence() {
         let mut keymap = Keymap::from_bindings([
             ("ctrl+o", "shell.focus"),
+            ("ctrl+m", "shell.toggle-maximized"),
             ("ctrl+q", "app.quit"),
             ("down", "panel.cursor-down"),
         ])
@@ -694,6 +706,17 @@ mod tests {
             ),
             InputDispatch::ShellInput(b"\x1b[B".to_vec())
         );
+        assert!(matches!(
+            keymap.route(
+                &mut application,
+                TerminalEvent::Key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::CONTROL)),
+                &terminal,
+                None,
+            ),
+            InputDispatch::Effects(_)
+        ));
+        assert!(application.shell().maximized());
+        assert_eq!(application.focus(), FocusTarget::Shell);
         assert_eq!(
             keymap.route(
                 &mut application,
@@ -703,6 +726,127 @@ mod tests {
             ),
             InputDispatch::Quit
         );
+    }
+
+    #[test]
+    fn shell_focus_routes_confirm_key_to_shell_without_an_operation_prompt() {
+        let mut keymap = Keymap::from_bindings([("y", "operation.confirm")]).unwrap();
+        let mut application = ApplicationState::new(snapshot("left", &[]), snapshot("right", &[]));
+        application.handle_event(Event::Command(Command::FocusShell));
+        let terminal = TerminalStateEngine::new(GridSize::new(20, 4)).snapshot();
+
+        assert_eq!(
+            keymap.route(
+                &mut application,
+                TerminalEvent::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
+                &terminal,
+                None,
+            ),
+            InputDispatch::ShellInput(b"y".to_vec())
+        );
+    }
+
+    #[test]
+    fn shell_focus_routes_skip_key_to_shell_without_a_conflict_prompt() {
+        let mut keymap = Keymap::from_bindings([("s", "operation.skip-conflicts")]).unwrap();
+        let mut application = ApplicationState::new(snapshot("left", &[]), snapshot("right", &[]));
+        application.handle_event(Event::Command(Command::FocusShell));
+        let terminal = TerminalStateEngine::new(GridSize::new(20, 4)).snapshot();
+
+        assert_eq!(
+            keymap.route(
+                &mut application,
+                TerminalEvent::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE)),
+                &terminal,
+                None,
+            ),
+            InputDispatch::ShellInput(b"s".to_vec())
+        );
+    }
+
+    #[test]
+    fn panel_focus_routes_operation_keys_to_host_commands() {
+        let mut keymap = Keymap::from_bindings([
+            ("y", "operation.confirm"),
+            ("s", "operation.skip-conflicts"),
+        ])
+        .unwrap();
+        let mut application = ApplicationState::new(snapshot("left", &[]), snapshot("right", &[]));
+        let terminal = TerminalStateEngine::new(GridSize::new(20, 4)).snapshot();
+
+        for character in ['y', 's'] {
+            assert_eq!(
+                keymap.route(
+                    &mut application,
+                    TerminalEvent::Key(
+                        KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE,)
+                    ),
+                    &terminal,
+                    None,
+                ),
+                InputDispatch::Effects(Vec::new())
+            );
+        }
+        assert_eq!(application.focus(), FocusTarget::Panel);
+    }
+
+    #[test]
+    fn shell_focus_routes_only_the_command_matching_the_active_operation_prompt() {
+        let mut keymap = Keymap::from_bindings([
+            ("y", "operation.confirm"),
+            ("s", "operation.skip-conflicts"),
+        ])
+        .unwrap();
+        let mut application = ApplicationState::new(
+            snapshot("left", &[("same", EntryKind::File)]),
+            snapshot("right", &[("same", EntryKind::File)]),
+        );
+        application.handle_event(Event::Command(Command::ToggleSelection));
+        application.handle_event(Event::Command(Command::MoveSelected));
+        application.handle_event(Event::Command(Command::FocusShell));
+        let terminal = TerminalStateEngine::new(GridSize::new(20, 4)).snapshot();
+
+        assert_eq!(
+            keymap.route(
+                &mut application,
+                TerminalEvent::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE)),
+                &terminal,
+                None,
+            ),
+            InputDispatch::ShellInput(b"s".to_vec())
+        );
+        assert!(matches!(
+            application.operation(),
+            Some(OperationStatus::Prompt(OperationPrompt::ConfirmMove {
+                entries: 1
+            }))
+        ));
+
+        assert_eq!(
+            keymap.route(
+                &mut application,
+                TerminalEvent::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
+                &terminal,
+                None,
+            ),
+            InputDispatch::Effects(Vec::new())
+        );
+        assert!(matches!(
+            application.operation(),
+            Some(OperationStatus::Prompt(OperationPrompt::ResolveConflicts {
+                names
+            })) if names == &[std::ffi::OsString::from("same")]
+        ));
+
+        let InputDispatch::Effects(effects) = keymap.route(
+            &mut application,
+            TerminalEvent::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE)),
+            &terminal,
+            None,
+        ) else {
+            panic!("active conflict prompt did not handle the skip command");
+        };
+        assert!(matches!(effects.as_slice(), [Effect::RunOperation(_)]));
     }
 
     #[test]
