@@ -218,6 +218,39 @@ pub trait Plugin: Send + Sync + 'static {
     ) -> Result<Vec<u8>, PluginError>;
 }
 
+/// Native-plugin implementation interface for Location domain operations.
+///
+/// The ABI adapter owns operation numbers, payload versions, positional
+/// fields, and result encoding. Implementations receive only owned,
+/// domain-shaped values.
+pub trait TypedLocationPlugin: Send + Sync + 'static {
+    fn run(
+        &self,
+        request: typed::LocationRequest,
+        cancellation: CancellationToken,
+        reporter: Reporter,
+    ) -> Result<typed::LocationResult, PluginError>;
+}
+
+struct TypedLocationPluginAdapter<T>(T);
+
+impl<T: TypedLocationPlugin> Plugin for TypedLocationPluginAdapter<T> {
+    fn run(
+        &self,
+        request: Request,
+        cancellation: CancellationToken,
+        reporter: Reporter,
+    ) -> Result<Vec<u8>, PluginError> {
+        let typed::Request::Location(request) = typed::Request::from_raw(request)? else {
+            return Err(PluginError::new(
+                Status::UNSUPPORTED,
+                "unsupported Location operation",
+            ));
+        };
+        typed::OperationResult::Location(self.0.run(request, cancellation, reporter)?).to_raw()
+    }
+}
+
 /// Process-lifetime ABI adapter. Native libraries are intentionally never
 /// unloaded, matching the host's no-hot-unload policy.
 pub struct AbiAdapter {
@@ -249,6 +282,16 @@ impl AbiAdapter {
         });
         adapter.api.plugin_context = (&mut *adapter as *mut Self).cast();
         &Box::leak(adapter).api
+    }
+
+    /// Leak an adapter that translates the stable C ABI to typed built-in
+    /// requests and results before calling the plugin implementation.
+    pub fn export_typed_location(
+        plugin_id: &str,
+        capabilities: u64,
+        plugin: impl TypedLocationPlugin,
+    ) -> *const PluginApi {
+        Self::export(plugin_id, capabilities, TypedLocationPluginAdapter(plugin))
     }
 
     #[allow(unsafe_code)]

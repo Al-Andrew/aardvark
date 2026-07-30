@@ -12,7 +12,13 @@ use aardvark_plugin_api::{
     ApiHeader, ByteSpan, OperationCallbacks, OperationHandle, OperationKind, OperationRequest,
     Progress, ProgressUnit, Status,
 };
-use aardvark_plugin_sdk::{AbiAdapter, CancellationToken, Plugin, PluginError, Reporter, Request};
+use aardvark_plugin_sdk::{
+    AbiAdapter, CancellationToken, Plugin, PluginError, Reporter, Request, TypedLocationPlugin,
+    typed::{
+        ArchiveRequest, DataMode, LocationConnection, LocationRequest, LocationResult,
+        OperationResult, Request as TypedRequest, Security,
+    },
+};
 
 struct ConformingPlugin;
 
@@ -102,6 +108,18 @@ impl Harness {
     }
 
     fn with_plugin(plugin: impl Plugin) -> Self {
+        Self::with_api(AbiAdapter::export("test.conformance", 0, plugin))
+    }
+
+    fn with_typed_location_plugin(plugin: impl TypedLocationPlugin) -> Self {
+        Self::with_api(AbiAdapter::export_typed_location(
+            "test.typed-location",
+            0,
+            plugin,
+        ))
+    }
+
+    fn with_api(api: *const aardvark_plugin_api::PluginApi) -> Self {
         let (progress_tx, progress) = mpsc::channel();
         let (completion_tx, completion) = mpsc::channel();
         let context = Box::into_raw(Box::new(CallbackContext {
@@ -111,7 +129,7 @@ impl Harness {
             progress_after_completion: AtomicBool::new(false),
         }));
         Self {
-            api: AbiAdapter::export("test.conformance", 0, plugin),
+            api,
             context,
             progress,
             completion,
@@ -145,6 +163,73 @@ impl Harness {
         assert_ne!(handle, 0);
         handle
     }
+}
+
+struct DomainShapedPlugin;
+
+impl TypedLocationPlugin for DomainShapedPlugin {
+    fn run(
+        &self,
+        request: LocationRequest,
+        _cancellation: CancellationToken,
+        _reporter: Reporter,
+    ) -> Result<LocationResult, PluginError> {
+        let LocationRequest::Connect { connection } = request else {
+            return Err(PluginError::invalid("expected typed connect request"));
+        };
+        Ok(LocationResult::Connected {
+            display_name: format!("FTP at {}", connection.host),
+        })
+    }
+}
+
+#[test]
+fn typed_location_plugin_receives_location_request_and_returns_location_result_through_abi() {
+    let request = TypedRequest::Location(LocationRequest::Connect {
+        connection: LocationConnection {
+            host: "files.example.test".into(),
+            port: 21,
+            security: Security::Plain,
+            mode: DataMode::Passive,
+            username: "guest".into(),
+            password: "guest".into(),
+            additional_trust_root: Vec::new(),
+        },
+    });
+    let raw = request.to_raw().unwrap();
+    let harness = Harness::with_typed_location_plugin(DomainShapedPlugin);
+
+    harness.start(raw.kind, &raw.payload);
+    let completion = harness
+        .completion
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+
+    assert_eq!(completion.status, Status::OK);
+    assert_eq!(
+        OperationResult::from_raw(&request, completion.payload).unwrap(),
+        OperationResult::Location(LocationResult::Connected {
+            display_name: "FTP at files.example.test".into(),
+        })
+    );
+}
+
+#[test]
+fn typed_location_adapter_rejects_archive_before_the_location_interface() {
+    let request = TypedRequest::Archive(ArchiveRequest::Browse {
+        archive: "backup.zip".into(),
+    });
+    let raw = request.to_raw().unwrap();
+    let harness = Harness::with_typed_location_plugin(DomainShapedPlugin);
+
+    harness.start(raw.kind, &raw.payload);
+    let completion = harness
+        .completion
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+
+    assert_eq!(completion.status, Status::UNSUPPORTED);
+    assert_eq!(completion.error, b"unsupported Location operation");
 }
 
 impl Drop for Harness {

@@ -10,13 +10,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-use aardvark_ftp_plugin::{CAPABILITIES, PLUGIN_ID, aardvark_plugin_entry_v0, encode_native_path};
+use aardvark_ftp_plugin::{CAPABILITIES, PLUGIN_ID, aardvark_plugin_entry_v0};
 use aardvark_plugin_api::{
     ApiHeader, ByteSpan, CancelOperationFn, HostApi, OperationCallbacks, OperationHandle,
     OperationKind, OperationRequest, Progress, Status, capability,
 };
 use aardvark_plugin_host::{LoadedPlugin, discover, platform_library_name};
-use aardvark_plugin_sdk::wire;
+use aardvark_plugin_sdk::{
+    typed::{
+        Credential, DataMode, DeleteKind, LocationConnection, LocationRequest, LocationResult,
+        OperationResult, Request as TypedRequest, Security,
+    },
+    wire,
+};
 use libunftp::ServerBuilder;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use suppaftp::rustls::{
@@ -49,11 +55,20 @@ unsafe extern "C" fn complete(
 #[allow(unsafe_code)]
 fn invoke(kind: OperationKind, fields: &[&[u8]]) -> (Status, Vec<u8>, Vec<u8>) {
     let payload = wire::encode(fields).unwrap();
+    invoke_request(kind, 0, &payload)
+}
+
+#[allow(unsafe_code)]
+fn invoke_request(
+    kind: OperationKind,
+    payload_version: u32,
+    payload: &[u8],
+) -> (Status, Vec<u8>, Vec<u8>) {
     let request = OperationRequest {
         header: ApiHeader::for_type::<OperationRequest>(),
         kind,
-        payload_version: 0,
-        payload: ByteSpan::from_slice(&payload),
+        payload_version,
+        payload: ByteSpan::from_slice(payload),
     };
     let (sender, receiver) = mpsc::channel();
     let sender = Box::new(sender);
@@ -74,6 +89,40 @@ fn invoke(kind: OperationKind, fields: &[&[u8]]) -> (Status, Vec<u8>, Vec<u8>) {
     };
     assert_eq!(started, Status::OK);
     receiver.recv_timeout(Duration::from_secs(5)).unwrap()
+}
+
+fn invoke_typed_location(request: LocationRequest) -> (Status, Option<LocationResult>, Vec<u8>) {
+    let typed = TypedRequest::Location(request);
+    let raw = typed.to_raw().unwrap();
+    let (status, payload, error) = invoke_request(raw.kind, raw.payload_version, &raw.payload);
+    let result = (status == Status::OK).then(|| {
+        let OperationResult::Location(result) = OperationResult::from_raw(&typed, payload).unwrap()
+        else {
+            unreachable!("Location request produced a non-Location result")
+        };
+        result
+    });
+    (status, result, error)
+}
+
+fn typed_connection(address: SocketAddr) -> LocationConnection {
+    typed_connection_with(address, DataMode::Passive, "ignored")
+}
+
+fn typed_connection_with(
+    address: SocketAddr,
+    mode: DataMode,
+    password: &str,
+) -> LocationConnection {
+    LocationConnection {
+        host: address.ip().to_string(),
+        port: address.port(),
+        security: Security::Plain,
+        mode,
+        username: Credential::from("user"),
+        password: Credential::from(password),
+        additional_trust_root: Vec::new(),
+    }
 }
 
 struct CancellingContext {
@@ -115,14 +164,24 @@ unsafe extern "C" fn cancelling_complete(
         .unwrap();
 }
 
+fn invoke_cancel_typed_location_on_progress(
+    request: LocationRequest,
+) -> (Status, Vec<u8>, Vec<u8>) {
+    let raw = TypedRequest::Location(request).to_raw().unwrap();
+    invoke_cancel_on_progress_request(raw.kind, raw.payload_version, &raw.payload)
+}
+
 #[allow(unsafe_code)]
-fn invoke_cancel_on_progress(kind: OperationKind, fields: &[&[u8]]) -> (Status, Vec<u8>, Vec<u8>) {
-    let payload = wire::encode(fields).unwrap();
+fn invoke_cancel_on_progress_request(
+    kind: OperationKind,
+    payload_version: u32,
+    payload: &[u8],
+) -> (Status, Vec<u8>, Vec<u8>) {
     let request = OperationRequest {
         header: ApiHeader::for_type::<OperationRequest>(),
         kind,
-        payload_version: 0,
-        payload: ByteSpan::from_slice(&payload),
+        payload_version,
+        payload: ByteSpan::from_slice(payload),
     };
     let host = HostApi {
         header: ApiHeader::for_type::<HostApi>(),
@@ -726,9 +785,9 @@ fn browse_crosses_the_native_abi_in_passive_and_real_active_modes() {
 
 #[test]
 fn independent_scripted_server_exercises_transfer_mutations_in_both_data_modes() {
-    for (mode, mode_field) in [
-        (Mode::Passive, b"passive".as_slice()),
-        (Mode::Active, b"active"),
+    for (mode, typed_mode) in [
+        (Mode::Passive, DataMode::Passive),
+        (Mode::Active, DataMode::Active),
     ] {
         let store = Arc::new(Mutex::new(HashMap::new()));
         let local = tempfile::tempdir().unwrap();
@@ -736,40 +795,40 @@ fn independent_scripted_server_exercises_transfer_mutations_in_both_data_modes()
         fs::write(&source, b"scripted-transfer").unwrap();
 
         let (address, server) = scripted_server_with_store(mode, true, Arc::clone(&store));
-        let mut fields = connection_fields(address, mode_field, b"secret");
-        fields[7] = encode_native_path(&source);
-        fields.push(b"uploaded.bin".to_vec());
-        let refs: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
-        let (status, _, error) = invoke(OperationKind::LOCATION_UPLOAD, &refs);
+        let (status, _, error) = invoke_typed_location(LocationRequest::Upload {
+            connection: typed_connection_with(address, typed_mode, "secret"),
+            local: source.clone(),
+            remote: "uploaded.bin".into(),
+        });
         assert_eq!(status, Status::OK, "{}", String::from_utf8_lossy(&error));
         server.join().unwrap();
 
         let (address, server) = scripted_server_with_store(mode, true, Arc::clone(&store));
-        let mut fields = connection_fields(address, mode_field, b"secret");
-        fields[7] = b"uploaded.bin".to_vec();
-        fields.push(b"renamed.bin".to_vec());
-        let refs: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
-        let (status, _, error) = invoke(OperationKind::LOCATION_RENAME, &refs);
+        let (status, _, error) = invoke_typed_location(LocationRequest::Rename {
+            connection: typed_connection_with(address, typed_mode, "secret"),
+            from: "uploaded.bin".into(),
+            to: "renamed.bin".into(),
+        });
         assert_eq!(status, Status::OK, "{}", String::from_utf8_lossy(&error));
         server.join().unwrap();
 
         let destination = local.path().join("destination.bin");
         let (address, server) = scripted_server_with_store(mode, true, Arc::clone(&store));
-        let mut fields = connection_fields(address, mode_field, b"secret");
-        fields[7] = b"renamed.bin".to_vec();
-        fields.push(encode_native_path(&destination));
-        let refs: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
-        let (status, _, error) = invoke(OperationKind::LOCATION_DOWNLOAD, &refs);
+        let (status, _, error) = invoke_typed_location(LocationRequest::Download {
+            connection: typed_connection_with(address, typed_mode, "secret"),
+            remote: "renamed.bin".into(),
+            local: destination.clone(),
+        });
         assert_eq!(status, Status::OK, "{}", String::from_utf8_lossy(&error));
         assert_eq!(fs::read(&destination).unwrap(), b"scripted-transfer");
         server.join().unwrap();
 
         let (address, server) = scripted_server_with_store(mode, true, Arc::clone(&store));
-        let mut fields = connection_fields(address, mode_field, b"secret");
-        fields[7] = b"renamed.bin".to_vec();
-        fields.push(b"file".to_vec());
-        let refs: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
-        let (status, _, error) = invoke(OperationKind::LOCATION_DELETE, &refs);
+        let (status, _, error) = invoke_typed_location(LocationRequest::Delete {
+            connection: typed_connection_with(address, typed_mode, "secret"),
+            path: "renamed.bin".into(),
+            kind: DeleteKind::File,
+        });
         assert_eq!(status, Status::OK, "{}", String::from_utf8_lossy(&error));
         server.join().unwrap();
         assert!(store.lock().unwrap().is_empty());
@@ -964,51 +1023,66 @@ impl Drop for LibunftpServer {
 }
 
 #[test]
-fn real_libunftp_server_exercises_browse_streams_and_mutations_through_abi() {
+fn typed_location_interface_exercises_all_operations_through_the_stable_abi() {
     let server = LibunftpServer::start();
-    let mut base = server.fields();
+    let connection = typed_connection(server.address);
+
+    let (status, result, error) = invoke_typed_location(LocationRequest::Connect {
+        connection: connection.clone(),
+    });
+    assert_eq!(status, Status::OK, "{}", String::from_utf8_lossy(&error));
+    assert_eq!(
+        result,
+        Some(LocationResult::Connected {
+            display_name: "FTP (UNENCRYPTED)".into(),
+        })
+    );
 
     let local_source = server._root.path().join("local-source.bin");
     std::fs::write(&local_source, vec![0x5a; 256 * 1024]).unwrap();
-    base[7] = encode_native_path(&local_source);
-    base.push(b"uploaded.bin".to_vec());
-    let refs: Vec<&[u8]> = base.iter().map(Vec::as_slice).collect();
-    let (status, _, error) = invoke(OperationKind::LOCATION_UPLOAD, &refs);
+    let (status, result, error) = invoke_typed_location(LocationRequest::Upload {
+        connection: connection.clone(),
+        local: local_source,
+        remote: "uploaded.bin".into(),
+    });
     assert_eq!(status, Status::OK, "{}", String::from_utf8_lossy(&error));
+    assert_eq!(result, Some(LocationResult::Completed));
 
-    let mut rename = server.fields();
-    rename[7] = b"uploaded.bin".to_vec();
-    rename.push(b"renamed.bin".to_vec());
-    let refs: Vec<&[u8]> = rename.iter().map(Vec::as_slice).collect();
-    let (status, _, error) = invoke(OperationKind::LOCATION_RENAME, &refs);
+    let (status, result, error) = invoke_typed_location(LocationRequest::Rename {
+        connection: connection.clone(),
+        from: "uploaded.bin".into(),
+        to: "renamed.bin".into(),
+    });
     assert_eq!(status, Status::OK, "{}", String::from_utf8_lossy(&error));
+    assert_eq!(result, Some(LocationResult::Completed));
 
     let destination = server._root.path().join("downloaded.bin");
-    let mut download = server.fields();
-    download[7] = b"renamed.bin".to_vec();
-    download.push(encode_native_path(&destination));
-    let refs: Vec<&[u8]> = download.iter().map(Vec::as_slice).collect();
-    let (status, _, error) = invoke(OperationKind::LOCATION_DOWNLOAD, &refs);
+    let (status, result, error) = invoke_typed_location(LocationRequest::Download {
+        connection: connection.clone(),
+        remote: "renamed.bin".into(),
+        local: destination.clone(),
+    });
     assert_eq!(status, Status::OK, "{}", String::from_utf8_lossy(&error));
+    assert_eq!(result, Some(LocationResult::Completed));
     assert_eq!(std::fs::read(&destination).unwrap(), vec![0x5a; 256 * 1024]);
 
-    let browse = server.fields();
-    let refs: Vec<&[u8]> = browse.iter().map(Vec::as_slice).collect();
-    let (status, payload, error) = invoke(OperationKind::LOCATION_BROWSE, &refs);
+    let (status, result, error) = invoke_typed_location(LocationRequest::Browse {
+        connection: connection.clone(),
+        path: String::new(),
+    });
     assert_eq!(status, Status::OK, "{}", String::from_utf8_lossy(&error));
-    assert!(
-        wire::decode(&payload)
-            .unwrap()
-            .iter()
-            .any(|line| line.ends_with(b"renamed.bin"))
-    );
+    let Some(LocationResult::Browse { entries }) = result else {
+        panic!("browse did not return typed entries");
+    };
+    assert!(entries.iter().any(|line| line.ends_with("renamed.bin")));
 
-    let mut delete = server.fields();
-    delete[7] = b"renamed.bin".to_vec();
-    delete.push(b"file".to_vec());
-    let refs: Vec<&[u8]> = delete.iter().map(Vec::as_slice).collect();
-    let (status, _, error) = invoke(OperationKind::LOCATION_DELETE, &refs);
+    let (status, result, error) = invoke_typed_location(LocationRequest::Delete {
+        connection,
+        path: "renamed.bin".into(),
+        kind: DeleteKind::File,
+    });
     assert_eq!(status, Status::OK, "{}", String::from_utf8_lossy(&error));
+    assert_eq!(result, Some(LocationResult::Completed));
 }
 
 #[test]
@@ -1017,11 +1091,12 @@ fn cancelled_transfers_clean_partials_and_retry_from_zero() {
 
     let upload_source = server._root.path().join("cancel-source.bin");
     std::fs::write(&upload_source, vec![0x33; 4 * 1024 * 1024]).unwrap();
-    let mut upload = server.fields();
-    upload[7] = encode_native_path(&upload_source);
-    upload.push(b"cancel-upload.bin".to_vec());
-    let refs: Vec<&[u8]> = upload.iter().map(Vec::as_slice).collect();
-    let (status, _, _) = invoke_cancel_on_progress(OperationKind::LOCATION_UPLOAD, &refs);
+    let upload = LocationRequest::Upload {
+        connection: typed_connection(server.address),
+        local: upload_source,
+        remote: "cancel-upload.bin".into(),
+    };
+    let (status, _, _) = invoke_cancel_typed_location_on_progress(upload.clone());
     assert_eq!(status, Status::CANCELLED);
     assert!(!server._root.path().join("cancel-upload.bin").exists());
     assert!(
@@ -1034,7 +1109,7 @@ fn cancelled_transfers_clean_partials_and_retry_from_zero() {
                 .contains(".partial"))
     );
 
-    let (status, _, error) = invoke(OperationKind::LOCATION_UPLOAD, &refs);
+    let (status, _, error) = invoke_typed_location(upload);
     assert_eq!(status, Status::OK, "{}", String::from_utf8_lossy(&error));
     assert_eq!(
         std::fs::metadata(server._root.path().join("cancel-upload.bin"))
@@ -1044,11 +1119,12 @@ fn cancelled_transfers_clean_partials_and_retry_from_zero() {
     );
 
     let destination = server._root.path().join("cancel-download.bin");
-    let mut download = server.fields();
-    download[7] = b"cancel-upload.bin".to_vec();
-    download.push(encode_native_path(&destination));
-    let refs: Vec<&[u8]> = download.iter().map(Vec::as_slice).collect();
-    let (status, _, _) = invoke_cancel_on_progress(OperationKind::LOCATION_DOWNLOAD, &refs);
+    let download = LocationRequest::Download {
+        connection: typed_connection(server.address),
+        remote: "cancel-upload.bin".into(),
+        local: destination.clone(),
+    };
+    let (status, _, _) = invoke_cancel_typed_location_on_progress(download.clone());
     assert_eq!(status, Status::CANCELLED);
     assert!(!destination.exists());
     assert!(
@@ -1061,7 +1137,7 @@ fn cancelled_transfers_clean_partials_and_retry_from_zero() {
                 .contains(".partial"))
     );
 
-    let (status, _, error) = invoke(OperationKind::LOCATION_DOWNLOAD, &refs);
+    let (status, _, error) = invoke_typed_location(download);
     assert_eq!(status, Status::OK, "{}", String::from_utf8_lossy(&error));
     assert_eq!(
         std::fs::metadata(destination).unwrap().len(),
@@ -1074,12 +1150,13 @@ fn interrupted_download_cleans_up_and_reconnect_retry_starts_from_zero() {
     let (address, server) = interrupted_download_server();
     let temporary = tempfile::tempdir().unwrap();
     let destination = temporary.path().join("retried.bin");
-    let mut fields = connection_fields(address, b"passive", b"secret");
-    fields[7] = b"remote.bin".to_vec();
-    fields.push(encode_native_path(&destination));
-    let refs: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
+    let download = LocationRequest::Download {
+        connection: typed_connection_with(address, DataMode::Passive, "secret"),
+        remote: "remote.bin".into(),
+        local: destination.clone(),
+    };
 
-    let (status, _, error) = invoke(OperationKind::LOCATION_DOWNLOAD, &refs);
+    let (status, _, error) = invoke_typed_location(download.clone());
     assert_eq!(status, Status::IO);
     assert!(String::from_utf8_lossy(&error).contains("advertised size"));
     assert!(!destination.exists());
@@ -1091,7 +1168,7 @@ fn interrupted_download_cleans_up_and_reconnect_retry_starts_from_zero() {
             .contains(".partial")
     }));
 
-    let (status, _, error) = invoke(OperationKind::LOCATION_DOWNLOAD, &refs);
+    let (status, _, error) = invoke_typed_location(download);
     assert_eq!(status, Status::OK, "{}", String::from_utf8_lossy(&error));
     assert_eq!(std::fs::read(destination).unwrap(), b"0123456789");
     server.join().unwrap();
@@ -1102,12 +1179,13 @@ fn concurrent_destination_creation_is_never_clobbered() {
     let temporary = tempfile::tempdir().unwrap();
     let destination = temporary.path().join("race.bin");
     let (address, server) = racing_download_server(destination.clone());
-    let mut fields = connection_fields(address, b"passive", b"secret");
-    fields[7] = b"remote.bin".to_vec();
-    fields.push(encode_native_path(&destination));
-    let refs: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
+    let download = LocationRequest::Download {
+        connection: typed_connection_with(address, DataMode::Passive, "secret"),
+        remote: "remote.bin".into(),
+        local: destination.clone(),
+    };
 
-    let (status, _, error) = invoke(OperationKind::LOCATION_DOWNLOAD, &refs);
+    let (status, _, error) = invoke_typed_location(download);
     assert_eq!(status, Status::IO);
     assert_eq!(std::fs::read(&destination).unwrap(), b"concurrent");
     assert!(
@@ -1138,12 +1216,12 @@ fn unix_download_destinations_preserve_non_unicode_native_paths() {
         .path()
         .join(OsString::from_vec(b"non-utf8-\xff.bin".to_vec()));
     let (address, server) = scripted_server_with_store(Mode::Passive, true, Arc::clone(&store));
-    let mut fields = connection_fields(address, b"passive", b"secret");
-    fields[7] = b"remote.bin".to_vec();
-    fields.push(encode_native_path(&destination));
-    let refs: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
 
-    let (status, _, error) = invoke(OperationKind::LOCATION_DOWNLOAD, &refs);
+    let (status, _, error) = invoke_typed_location(LocationRequest::Download {
+        connection: typed_connection_with(address, DataMode::Passive, "secret"),
+        remote: "remote.bin".into(),
+        local: destination.clone(),
+    });
     assert_eq!(status, Status::OK, "{}", String::from_utf8_lossy(&error));
     assert_eq!(fs::read(destination).unwrap(), b"native-path");
     server.join().unwrap();

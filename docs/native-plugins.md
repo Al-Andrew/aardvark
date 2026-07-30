@@ -41,6 +41,11 @@ covers the built-in Location operations (connect, browse, download, upload,
 rename, and delete) and archive operations (browse, extract, and create).
 Translation owns the v0 operation numbers, payload version, positional fields,
 and result triples; Rust values remain on their side of the FFI seam.
+Location implementations can implement `TypedLocationPlugin` and export
+through `AbiAdapter::export_typed_location`, so the stable ABI adapter
+performs translation before invoking implementation code. The raw `Plugin`
+interface remains available for adapters that have not migrated, including
+the bundled archive plugin.
 
 `Request::to_raw` and `Request::from_raw` preserve the frozen v0 bytes. The raw
 `aardvark-plugin-api` structures and SDK `Request`/`wire` interfaces remain
@@ -87,7 +92,10 @@ defensive policy, not a sandbox against a malicious native plugin.
 The bundled FTP plugin is another ordinary `location.v0` ABI consumer and
 receives no privileged host services. It supports FTP and explicit FTPS
 (`AUTH TLS`), passive and active data connections, browsing, streaming upload
-and download, rename, and file or directory deletion.
+and download, rename, and file or directory deletion. Its implementation
+receives typed Location requests and returns typed Location results; it does
+not interpret ABI operation numbers, payload versions, positional fields, or
+native-path bytes.
 
 Plain FTP is reported as **UNENCRYPTED** because its credentials and content
 are visible to the network. FTPS validates the server certificate and hostname

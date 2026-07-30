@@ -19,10 +19,10 @@ use std::{
 
 use aardvark_plugin_api::{HostApi, PluginApi, ProgressUnit, Status, capability};
 use aardvark_plugin_sdk::{
-    AbiAdapter, CancellationToken, Plugin, PluginError, Reporter, Request,
+    AbiAdapter, CancellationToken, PluginError, Reporter, TypedLocationPlugin,
     typed::{
-        self, DataMode as TypedDataMode, DeleteKind, LocationConnection, LocationRequest,
-        LocationResult, OperationResult, Security,
+        Credential, DataMode as TypedDataMode, DeleteKind, LocationConnection, LocationRequest,
+        LocationResult, Security,
     },
 };
 use suppaftp::{FtpError, Mode, RustlsConnector, RustlsFtpStream, Status as FtpStatus, rustls};
@@ -38,8 +38,8 @@ pub const CAPABILITIES: u64 = capability::LOCATION_BROWSE
     | capability::LOCATION_DELETE;
 
 struct Credentials {
-    username: typed::Credential,
-    password: typed::Credential,
+    username: Credential,
+    password: Credential,
 }
 
 impl fmt::Debug for Credentials {
@@ -214,71 +214,70 @@ fn connect_stream(address: SocketAddr, policy: Policy) -> Result<RustlsFtpStream
 #[derive(Default)]
 struct FtpPlugin;
 
-impl Plugin for FtpPlugin {
+impl TypedLocationPlugin for FtpPlugin {
     fn run(
         &self,
-        request: Request,
+        request: LocationRequest,
         cancellation: CancellationToken,
         reporter: Reporter,
-    ) -> Result<Vec<u8>, PluginError> {
+    ) -> Result<LocationResult, PluginError> {
         cancellation.check()?;
-        let request = typed::Request::from_raw(request)?;
         let result = match request {
-            typed::Request::Location(LocationRequest::Connect { connection }) => {
+            LocationRequest::Connect { connection } => {
                 let connection = Connection::from_typed(connection)?;
                 let secure = connection.secure;
                 let mut ftp = connection.connect(&cancellation)?;
                 let _ = ftp.quit();
-                OperationResult::Location(LocationResult::Connected {
+                LocationResult::Connected {
                     display_name: if secure {
                         "FTPS (TLS encrypted)"
                     } else {
                         "FTP (UNENCRYPTED)"
                     }
                     .into(),
-                })
+                }
             }
-            typed::Request::Location(LocationRequest::Browse { connection, path }) => {
+            LocationRequest::Browse { connection, path } => {
                 let connection = Connection::from_typed(connection)?;
                 let entries = browse(&connection, &path, &cancellation)?;
-                OperationResult::Location(LocationResult::Browse { entries })
+                LocationResult::Browse { entries }
             }
-            typed::Request::Location(LocationRequest::Download {
+            LocationRequest::Download {
                 connection,
                 remote,
                 local,
-            }) => {
+            } => {
                 let connection = Connection::from_typed(connection)?;
                 download(&connection, &remote, &local, &cancellation, &reporter)?;
-                OperationResult::Location(LocationResult::Completed)
+                LocationResult::Completed
             }
-            typed::Request::Location(LocationRequest::Upload {
+            LocationRequest::Upload {
                 connection,
                 local,
                 remote,
-            }) => {
+            } => {
                 let connection = Connection::from_typed(connection)?;
                 upload(&connection, &local, &remote, &cancellation, &reporter)?;
-                OperationResult::Location(LocationResult::Completed)
+                LocationResult::Completed
             }
-            typed::Request::Location(LocationRequest::Rename {
+            LocationRequest::Rename {
                 connection,
                 from,
                 to,
-            }) => {
+            } => {
                 let connection = Connection::from_typed(connection)?;
                 let mut ftp = connection.connect(&cancellation)?;
                 cancellation.check()?;
                 ftp.rename(&from, &to)
                     .map_err(|error| operation_error("rename", error, &cancellation))?;
                 let _ = ftp.quit();
-                OperationResult::Location(LocationResult::Completed)
+                LocationResult::Completed
             }
-            typed::Request::Location(LocationRequest::Delete {
+            LocationRequest::Delete {
                 connection,
                 path,
                 kind,
-            }) => {
+            } => {
                 let connection = Connection::from_typed(connection)?;
                 let mut ftp = connection.connect(&cancellation)?;
                 cancellation.check()?;
@@ -288,32 +287,11 @@ impl Plugin for FtpPlugin {
                 }
                 .map_err(|error| operation_error("delete", error, &cancellation))?;
                 let _ = ftp.quit();
-                OperationResult::Location(LocationResult::Completed)
-            }
-            typed::Request::Archive(_) => {
-                return Err(PluginError::new(
-                    Status::UNSUPPORTED,
-                    "unsupported FTP operation",
-                ));
+                LocationResult::Completed
             }
         };
-        result.to_raw()
+        Ok(result)
     }
-}
-
-#[cfg(unix)]
-pub fn encode_native_path(path: &Path) -> Vec<u8> {
-    use std::os::unix::ffi::OsStrExt;
-    path.as_os_str().as_bytes().to_vec()
-}
-
-#[cfg(windows)]
-pub fn encode_native_path(path: &Path) -> Vec<u8> {
-    use std::os::windows::ffi::OsStrExt;
-    path.as_os_str()
-        .encode_wide()
-        .flat_map(u16::to_le_bytes)
-        .collect()
 }
 
 fn browse(
@@ -637,8 +615,9 @@ pub unsafe extern "C" fn aardvark_plugin_entry_v0(host: *const HostApi) -> *cons
         return std::ptr::null();
     }
     std::panic::catch_unwind(|| {
-        *API.get_or_init(|| AbiAdapter::export(PLUGIN_ID, CAPABILITIES, FtpPlugin) as usize)
-            as *const PluginApi
+        *API.get_or_init(|| {
+            AbiAdapter::export_typed_location(PLUGIN_ID, CAPABILITIES, FtpPlugin) as usize
+        }) as *const PluginApi
     })
     .unwrap_or(std::ptr::null())
 }
