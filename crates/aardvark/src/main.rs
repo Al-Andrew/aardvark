@@ -23,7 +23,7 @@ use aardvark_terminal::{
 };
 use aardvark_tui::{
     config::{Config, PlatformConfigPaths},
-    input::{InputDispatch, ShellViewport},
+    input::{InputContext, InputDispatch, ScriptPromptResponse, ShellViewport},
     render,
 };
 use crossterm::{
@@ -142,31 +142,17 @@ async fn run_interactive() -> AppResult<()> {
                     height,
                 })
             });
-            if let crossterm::event::Event::Key(key) = &input_event {
-                if key.code == crossterm::event::KeyCode::Esc {
-                    scripts.cancel_all();
-                }
-                if let Some(prompt) = scripts.next_prompt() {
-                    let response = match key.code {
-                        crossterm::event::KeyCode::Char('y' | 'Y') => {
-                            Some(PromptResponse::Confirmed(true))
-                        }
-                        crossterm::event::KeyCode::Char('n' | 'N') => {
-                            Some(PromptResponse::Confirmed(false))
-                        }
-                        crossterm::event::KeyCode::Esc => Some(PromptResponse::Cancelled),
-                        _ => None,
-                    };
-                    if let Some(response) = response {
-                        scripts.respond_prompt(prompt, response);
-                        continue;
-                    }
-                }
-            }
-            match config
-                .keymap
-                .route(&mut application, input_event, &shell_snapshot, viewport)
-            {
+            let script_prompt = scripts.next_prompt();
+            let input_context = script_prompt
+                .map(|_| InputContext::script_prompt())
+                .unwrap_or_default();
+            match config.keymap.route_with_context(
+                &mut application,
+                input_event,
+                &shell_snapshot,
+                viewport,
+                input_context,
+            ) {
                 InputDispatch::Ignored => {}
                 InputDispatch::Quit => {
                     scripts.cancel_all();
@@ -225,6 +211,16 @@ async fn run_interactive() -> AppResult<()> {
                     if let Err(error) = scripts.invoke(&command, &application) {
                         shell.set_status(format!("Could not invoke {command}: {error}"));
                     }
+                }
+                InputDispatch::ScriptPrompt(response) => {
+                    let Some(prompt) = script_prompt else {
+                        continue;
+                    };
+                    let response = match response {
+                        ScriptPromptResponse::Confirmed(value) => PromptResponse::Confirmed(value),
+                        ScriptPromptResponse::Cancelled => PromptResponse::Cancelled,
+                    };
+                    scripts.respond_prompt(prompt, response);
                 }
             }
         }

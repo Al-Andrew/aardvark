@@ -30,6 +30,26 @@ pub enum InputDispatch {
     EffectsAndShellInput(Vec<Effect>, Vec<u8>),
     ShellInput(Vec<u8>),
     ScriptCommand(String),
+    ScriptPrompt(ScriptPromptResponse),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScriptPromptResponse {
+    Confirmed(bool),
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct InputContext {
+    script_prompt_active: bool,
+}
+
+impl InputContext {
+    pub const fn script_prompt() -> Self {
+        Self {
+            script_prompt_active: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -273,8 +293,39 @@ impl Keymap {
         terminal: &GridSnapshot,
         shell_viewport: Option<ShellViewport>,
     ) -> InputDispatch {
+        self.route_with_context(
+            application,
+            event,
+            terminal,
+            shell_viewport,
+            InputContext::default(),
+        )
+    }
+
+    pub fn route_with_context(
+        &mut self,
+        application: &mut ApplicationState,
+        event: TerminalEvent,
+        terminal: &GridSnapshot,
+        shell_viewport: Option<ShellViewport>,
+        context: InputContext,
+    ) -> InputDispatch {
         if let TerminalEvent::Key(key) = event {
             if let Some(action) = self.translate(key) {
+                if let InputAction::Command(command) = &action
+                    && is_shell_management_or_quit(command)
+                {
+                    return dispatch_command(
+                        application,
+                        command.clone(),
+                        terminal.focus_reporting,
+                    );
+                }
+                if context.script_prompt_active
+                    && let Some(response) = script_prompt_response(key)
+                {
+                    return InputDispatch::ScriptPrompt(response);
+                }
                 match action {
                     InputAction::ScriptCommand(command)
                         if application.focus() == FocusTarget::Panel =>
@@ -285,24 +336,14 @@ impl Keymap {
                         if application.focus() == FocusTarget::Panel
                             || is_global_command(application, &command) =>
                     {
-                        let previous_focus = application.focus();
-                        let dispatch = dispatch_command(application, command);
-                        if terminal.focus_reporting && previous_focus != application.focus() {
-                            let focus = match application.focus() {
-                                FocusTarget::Panel => b"\x1b[O".to_vec(),
-                                FocusTarget::Shell => b"\x1b[I".to_vec(),
-                            };
-                            return match dispatch {
-                                InputDispatch::Effects(effects) => {
-                                    InputDispatch::EffectsAndShellInput(effects, focus)
-                                }
-                                other => other,
-                            };
-                        }
-                        return dispatch;
+                        return dispatch_command(application, command, terminal.focus_reporting);
                     }
                     InputAction::Command(_) | InputAction::ScriptCommand(_) => {}
                 }
+            } else if context.script_prompt_active
+                && let Some(response) = script_prompt_response(key)
+            {
+                return InputDispatch::ScriptPrompt(response);
             }
             if application.focus() != FocusTarget::Shell
                 || !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
@@ -385,12 +426,27 @@ impl ShellViewport {
     }
 }
 
-fn dispatch_command(application: &mut ApplicationState, command: Command) -> InputDispatch {
-    if command == Command::Quit {
+fn dispatch_command(
+    application: &mut ApplicationState,
+    command: Command,
+    focus_reporting: bool,
+) -> InputDispatch {
+    let previous_focus = application.focus();
+    let dispatch = if command == Command::Quit {
         InputDispatch::Quit
     } else {
         InputDispatch::Effects(application.handle_event(Event::Command(command)))
+    };
+    if focus_reporting && previous_focus != application.focus() {
+        let focus = match application.focus() {
+            FocusTarget::Panel => b"\x1b[O".to_vec(),
+            FocusTarget::Shell => b"\x1b[I".to_vec(),
+        };
+        if let InputDispatch::Effects(effects) = dispatch {
+            return InputDispatch::EffectsAndShellInput(effects, focus);
+        }
     }
+    dispatch
 }
 
 fn is_global_command(application: &ApplicationState, command: &Command) -> bool {
@@ -401,8 +457,8 @@ fn is_global_command(application: &ApplicationState, command: &Command) -> bool 
         | Command::ToggleShellMaximized
         | Command::GrowShell
         | Command::ShrinkShell
-        | Command::SyncShellToPanel
-        | Command::CancelOperation => true,
+        | Command::SyncShellToPanel => true,
+        Command::CancelOperation => application.operation().is_some(),
         Command::ConfirmOperation => matches!(
             application.operation(),
             Some(OperationStatus::Prompt(
@@ -416,6 +472,33 @@ fn is_global_command(application: &ApplicationState, command: &Command) -> bool 
             ))
         ),
         _ => false,
+    }
+}
+
+fn is_shell_management_or_quit(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Quit
+            | Command::FocusShell
+            | Command::ToggleShellCollapsed
+            | Command::ToggleShellMaximized
+            | Command::GrowShell
+            | Command::ShrinkShell
+            | Command::SyncShellToPanel
+    )
+}
+
+fn script_prompt_response(key: KeyEvent) -> Option<ScriptPromptResponse> {
+    if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+        || key.modifiers != KeyModifiers::NONE
+    {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char('y' | 'Y') => Some(ScriptPromptResponse::Confirmed(true)),
+        KeyCode::Char('n' | 'N') => Some(ScriptPromptResponse::Confirmed(false)),
+        KeyCode::Esc => Some(ScriptPromptResponse::Cancelled),
+        _ => None,
     }
 }
 
@@ -747,6 +830,220 @@ mod tests {
     }
 
     #[test]
+    fn shell_focus_routes_confirmation_to_an_active_script_prompt() {
+        let mut keymap = Keymap::from_bindings([("y", "operation.confirm")]).unwrap();
+        let mut application = ApplicationState::new(snapshot("left", &[]), snapshot("right", &[]));
+        application.handle_event(Event::Command(Command::FocusShell));
+        let terminal = TerminalStateEngine::new(GridSize::new(20, 4)).snapshot();
+
+        assert_eq!(
+            keymap.route_with_context(
+                &mut application,
+                TerminalEvent::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
+                &terminal,
+                None,
+                InputContext::script_prompt(),
+            ),
+            InputDispatch::ScriptPrompt(ScriptPromptResponse::Confirmed(true))
+        );
+    }
+
+    #[test]
+    fn shell_focus_routes_rejection_to_an_active_script_prompt() {
+        let mut keymap = Keymap::from_bindings([("n", "panel.sort-by-name")]).unwrap();
+        let mut application = ApplicationState::new(snapshot("left", &[]), snapshot("right", &[]));
+        application.handle_event(Event::Command(Command::FocusShell));
+        let terminal = TerminalStateEngine::new(GridSize::new(20, 4)).snapshot();
+
+        assert_eq!(
+            keymap.route_with_context(
+                &mut application,
+                TerminalEvent::Key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)),
+                &terminal,
+                None,
+                InputContext::script_prompt(),
+            ),
+            InputDispatch::ScriptPrompt(ScriptPromptResponse::Confirmed(false))
+        );
+    }
+
+    #[test]
+    fn shell_focus_routes_cancellation_to_an_active_script_prompt() {
+        let mut keymap = Keymap::from_bindings([("esc", "operation.cancel")]).unwrap();
+        let mut application = ApplicationState::new(snapshot("left", &[]), snapshot("right", &[]));
+        application.handle_event(Event::Command(Command::FocusShell));
+        let terminal = TerminalStateEngine::new(GridSize::new(20, 4)).snapshot();
+
+        assert_eq!(
+            keymap.route_with_context(
+                &mut application,
+                TerminalEvent::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+                &terminal,
+                None,
+                InputContext::script_prompt(),
+            ),
+            InputDispatch::ScriptPrompt(ScriptPromptResponse::Cancelled)
+        );
+    }
+
+    #[test]
+    fn shell_focus_forwards_modified_answers_while_script_prompt_is_active() {
+        let mut keymap =
+            Keymap::from_bindings([("y", "operation.confirm"), ("n", "panel.sort-by-name")])
+                .unwrap();
+        let mut application = ApplicationState::new(
+            snapshot("left", &[("file", EntryKind::File)]),
+            snapshot("right", &[]),
+        );
+        application.handle_event(Event::Command(Command::ToggleSelection));
+        application.handle_event(Event::Command(Command::MoveSelected));
+        application.handle_event(Event::Command(Command::FocusShell));
+        let terminal = TerminalStateEngine::new(GridSize::new(20, 4)).snapshot();
+
+        for (key, expected) in [
+            (
+                KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+                b"\x19".as_slice(),
+            ),
+            (
+                KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT),
+                b"\x1bn".as_slice(),
+            ),
+        ] {
+            assert_eq!(
+                keymap.route_with_context(
+                    &mut application,
+                    TerminalEvent::Key(key),
+                    &terminal,
+                    None,
+                    InputContext::script_prompt(),
+                ),
+                InputDispatch::ShellInput(expected.to_vec())
+            );
+            assert!(matches!(
+                application.operation(),
+                Some(OperationStatus::Prompt(OperationPrompt::ConfirmMove {
+                    entries: 1
+                }))
+            ));
+        }
+    }
+
+    #[test]
+    fn panel_focus_routes_rejection_to_an_active_script_prompt() {
+        let mut keymap = Keymap::from_bindings([("n", "panel.sort-by-name")]).unwrap();
+        let mut application = ApplicationState::new(
+            snapshot(
+                "left",
+                &[("z", EntryKind::Directory), ("a", EntryKind::File)],
+            ),
+            snapshot("right", &[]),
+        );
+        application.handle_event(Event::Command(Command::SortByKind));
+        let terminal = TerminalStateEngine::new(GridSize::new(20, 4)).snapshot();
+
+        assert_eq!(
+            keymap.route_with_context(
+                &mut application,
+                TerminalEvent::Key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)),
+                &terminal,
+                None,
+                InputContext::script_prompt(),
+            ),
+            InputDispatch::ScriptPrompt(ScriptPromptResponse::Confirmed(false))
+        );
+        assert_eq!(
+            application
+                .panel(application.active_panel())
+                .visible_entries()
+                .next()
+                .unwrap()
+                .name(),
+            std::ffi::OsStr::new("z")
+        );
+    }
+
+    #[test]
+    fn script_prompt_ignores_key_releases() {
+        let mut keymap = Keymap::from_bindings([("y", "operation.confirm")]).unwrap();
+        let mut application = ApplicationState::new(snapshot("left", &[]), snapshot("right", &[]));
+        let terminal = TerminalStateEngine::new(GridSize::new(20, 4)).snapshot();
+        let mut release = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+        release.kind = KeyEventKind::Release;
+
+        assert_eq!(
+            keymap.route_with_context(
+                &mut application,
+                TerminalEvent::Key(release),
+                &terminal,
+                None,
+                InputContext::script_prompt(),
+            ),
+            InputDispatch::Ignored
+        );
+    }
+
+    #[test]
+    fn global_shell_commands_keep_precedence_over_an_active_script_prompt() {
+        let mut keymap =
+            Keymap::from_bindings([("ctrl+m", "shell.toggle-maximized"), ("alt+q", "app.quit")])
+                .unwrap();
+        let mut application = ApplicationState::new(snapshot("left", &[]), snapshot("right", &[]));
+        let terminal = TerminalStateEngine::new(GridSize::new(20, 4)).snapshot();
+
+        assert!(matches!(
+            keymap.route_with_context(
+                &mut application,
+                TerminalEvent::Key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::CONTROL)),
+                &terminal,
+                None,
+                InputContext::script_prompt(),
+            ),
+            InputDispatch::Effects(_)
+        ));
+        assert!(application.shell().maximized());
+        assert_eq!(
+            keymap.route_with_context(
+                &mut application,
+                TerminalEvent::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT)),
+                &terminal,
+                None,
+                InputContext::script_prompt(),
+            ),
+            InputDispatch::Quit
+        );
+    }
+
+    #[test]
+    fn shell_focus_forwards_rejection_and_cancellation_without_any_prompt() {
+        let mut keymap =
+            Keymap::from_bindings([("n", "panel.sort-by-name"), ("esc", "operation.cancel")])
+                .unwrap();
+        let mut application = ApplicationState::new(snapshot("left", &[]), snapshot("right", &[]));
+        application.handle_event(Event::Command(Command::FocusShell));
+        let terminal = TerminalStateEngine::new(GridSize::new(20, 4)).snapshot();
+
+        assert_eq!(
+            keymap.route(
+                &mut application,
+                TerminalEvent::Key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)),
+                &terminal,
+                None,
+            ),
+            InputDispatch::ShellInput(b"n".to_vec())
+        );
+        assert_eq!(
+            keymap.route(
+                &mut application,
+                TerminalEvent::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+                &terminal,
+                None,
+            ),
+            InputDispatch::ShellInput(b"\x1b".to_vec())
+        );
+    }
+
+    #[test]
     fn shell_focus_routes_skip_key_to_shell_without_a_conflict_prompt() {
         let mut keymap = Keymap::from_bindings([("s", "operation.skip-conflicts")]).unwrap();
         let mut application = ApplicationState::new(snapshot("left", &[]), snapshot("right", &[]));
@@ -847,6 +1144,43 @@ mod tests {
             panic!("active conflict prompt did not handle the skip command");
         };
         assert!(matches!(effects.as_slice(), [Effect::RunOperation(_)]));
+    }
+
+    #[test]
+    fn script_prompt_takes_precedence_over_a_competing_file_operation_prompt() {
+        let mut keymap =
+            Keymap::from_bindings([("y", "operation.confirm"), ("esc", "operation.cancel")])
+                .unwrap();
+        let mut application = ApplicationState::new(
+            snapshot("left", &[("file", EntryKind::File)]),
+            snapshot("right", &[]),
+        );
+        application.handle_event(Event::Command(Command::ToggleSelection));
+        application.handle_event(Event::Command(Command::MoveSelected));
+        application.handle_event(Event::Command(Command::FocusShell));
+        let terminal = TerminalStateEngine::new(GridSize::new(20, 4)).snapshot();
+
+        for (key, response) in [
+            (KeyCode::Char('y'), ScriptPromptResponse::Confirmed(true)),
+            (KeyCode::Esc, ScriptPromptResponse::Cancelled),
+        ] {
+            assert_eq!(
+                keymap.route_with_context(
+                    &mut application,
+                    TerminalEvent::Key(KeyEvent::new(key, KeyModifiers::NONE)),
+                    &terminal,
+                    None,
+                    InputContext::script_prompt(),
+                ),
+                InputDispatch::ScriptPrompt(response)
+            );
+            assert!(matches!(
+                application.operation(),
+                Some(OperationStatus::Prompt(OperationPrompt::ConfirmMove {
+                    entries: 1
+                }))
+            ));
+        }
     }
 
     #[test]
