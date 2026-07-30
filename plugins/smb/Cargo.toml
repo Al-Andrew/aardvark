@@ -1,0 +1,21 @@
+[package]
+name = "aardvark-smb-plugin"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+aardvark-plugin-api = { path = "../../crates/plugin-api" }
+aardvark-plugin-sdk = { path = "../../crates/plugin-sdk" }
+smb2 = "0.13.1"
+tokio = { version = "1.49.0", features = ["rt-multi-thread"] }
+
+[dev-dependencies]
+aardvark-plugin-sdk = { path = "../../crates/plugin-sdk", features = ["contract-test-support"] }
+
+[lints]
+workspace = true

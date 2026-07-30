@@ -30,8 +30,20 @@ mod ftp;
 
 pub use ftp::NativeFtpLocation;
 
+#[derive(Clone, Debug)]
+pub struct NativeSmbLocation {
+    identity: LocationId,
+}
+
+impl NativeSmbLocation {
+    pub fn identity(&self) -> &LocationId {
+        &self.identity
+    }
+}
+
 const ARCHIVE_INTERFACE: &str = "archive.v0";
 const FTP_PLUGIN_ID: &str = "org.aardvark.ftp";
+const SMB_PLUGIN_ID: &str = "org.aardvark.smb";
 const PLUGIN_DIRECTORY_ENV: &str = "AARDVARK_PLUGIN_DIR";
 
 pub fn production_location_runtime() -> Result<LocationRuntime, NativeLocationError> {
@@ -65,16 +77,36 @@ pub fn load_native_ftp_location_runtime(
     root: &Path,
     connection: LocationConnection,
 ) -> Result<(LocationRuntime, NativeFtpLocation), NativeLocationError> {
-    let (runtime, ftp) = load_native_location_runtime_inner(root, Some(connection))?;
+    let (runtime, ftp) =
+        load_native_location_runtime_inner(root, Some((FTP_PLUGIN_ID, connection)))?;
     Ok((
         runtime,
         ftp.ok_or(NativeLocationError::MissingPlugin(FTP_PLUGIN_ID))?,
     ))
 }
 
+/// Loads the production native adapters and connects one SMB location.
+///
+/// The returned identity is opaque and can be handed directly to panels,
+/// scripts, and [`aardvark_core::operation::FileOperation`].
+pub fn load_native_smb_location_runtime(
+    root: &Path,
+    connection: LocationConnection,
+) -> Result<(LocationRuntime, NativeSmbLocation), NativeLocationError> {
+    let (runtime, remote) =
+        load_native_location_runtime_inner(root, Some((SMB_PLUGIN_ID, connection)))?;
+    let smb = remote.map(|location| NativeSmbLocation {
+        identity: location.identity().clone(),
+    });
+    Ok((
+        runtime,
+        smb.ok_or(NativeLocationError::MissingPlugin(SMB_PLUGIN_ID))?,
+    ))
+}
+
 fn load_native_location_runtime_inner(
     root: &Path,
-    ftp_connection: Option<LocationConnection>,
+    remote_connection: Option<(&'static str, LocationConnection)>,
 ) -> Result<(LocationRuntime, Option<NativeFtpLocation>), NativeLocationError> {
     let mut runtime = LocationRuntime::new();
     let mut ftp_location = None;
@@ -84,21 +116,23 @@ fn load_native_location_runtime_inner(
             .interfaces
             .iter()
             .any(|interface| interface == ARCHIVE_INTERFACE);
-        let is_ftp = ftp_connection.is_some()
-            && discovered.manifest.id == FTP_PLUGIN_ID
-            && discovered
-                .manifest
-                .interfaces
-                .iter()
-                .any(|interface| interface == "location.v0");
-        if !is_archive && !is_ftp {
+        let is_remote = remote_connection.as_ref().is_some_and(|(id, _)| {
+            discovered.manifest.id == *id
+                && discovered
+                    .manifest
+                    .interfaces
+                    .iter()
+                    .any(|interface| interface == "location.v0")
+        });
+        if !is_archive && !is_remote {
             continue;
         }
         let plugin = LoadedPlugin::load(&discovered).map_err(NativeLocationError::Host)?;
-        if is_ftp {
-            let connection = ftp_connection
+        if is_remote {
+            let connection = remote_connection
                 .as_ref()
-                .expect("FTP discovery is qualified by a connection")
+                .expect("remote discovery is qualified by a connection")
+                .1
                 .clone();
             let (adapter, location) = ftp::NativeFtpAdapter::new(plugin, connection)?;
             runtime

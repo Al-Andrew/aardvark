@@ -71,6 +71,8 @@ retain the command-delimiter validation described below.
 
 The bundled FTP plugin's security model, timeouts, retry rules, cleanup, and
 path encoding are documented in [FTP and explicit FTPS locations](ftp-ftps.md).
+The bundled SMB plugin's evidence-gated security and interoperability status is
+documented in [SMB2/3 qualification](smb-qualification.md).
 
 The v0 host table contains its header and zeroed reserved append-only space. It
 grants no private filesystem, archive, UI, allocation, or operation-engine

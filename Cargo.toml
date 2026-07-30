@@ -10,6 +10,7 @@ members = [
     "crates/tui",
     "plugins/archive",
     "plugins/ftp",
+    "plugins/smb",
 ]
 resolver = "3"
 
