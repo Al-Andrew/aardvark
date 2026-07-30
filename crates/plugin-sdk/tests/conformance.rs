@@ -13,10 +13,12 @@ use aardvark_plugin_api::{
     Progress, ProgressUnit, Status,
 };
 use aardvark_plugin_sdk::{
-    AbiAdapter, CancellationToken, Plugin, PluginError, Reporter, Request, TypedLocationPlugin,
+    AbiAdapter, CancellationToken, Plugin, PluginError, Reporter, Request, TypedArchivePlugin,
+    TypedLocationPlugin,
     typed::{
-        ArchiveRequest, DataMode, LocationConnection, LocationRequest, LocationResult,
-        OperationResult, Request as TypedRequest, Security,
+        ArchiveEntry, ArchiveEntryKind, ArchiveRequest, ArchiveResult, DataMode,
+        LocationConnection, LocationRequest, LocationResult, OperationResult,
+        Request as TypedRequest, Security,
     },
 };
 
@@ -114,6 +116,14 @@ impl Harness {
     fn with_typed_location_plugin(plugin: impl TypedLocationPlugin) -> Self {
         Self::with_api(AbiAdapter::export_typed_location(
             "test.typed-location",
+            0,
+            plugin,
+        ))
+    }
+
+    fn with_typed_archive_plugin(plugin: impl TypedArchivePlugin) -> Self {
+        Self::with_api(AbiAdapter::export_typed_archive(
+            "test.typed-archive",
             0,
             plugin,
         ))
@@ -230,6 +240,83 @@ fn typed_location_adapter_rejects_archive_before_the_location_interface() {
 
     assert_eq!(completion.status, Status::UNSUPPORTED);
     assert_eq!(completion.error, b"unsupported Location operation");
+}
+
+struct DomainShapedArchivePlugin;
+
+impl TypedArchivePlugin for DomainShapedArchivePlugin {
+    fn run(
+        &self,
+        request: ArchiveRequest,
+        _cancellation: CancellationToken,
+        _reporter: Reporter,
+    ) -> Result<ArchiveResult, PluginError> {
+        let ArchiveRequest::Browse { archive } = request else {
+            return Err(PluginError::invalid(
+                "expected typed archive browse request",
+            ));
+        };
+        Ok(ArchiveResult::Browse {
+            entries: vec![ArchiveEntry {
+                path: archive.join("entry"),
+                kind: ArchiveEntryKind::File,
+                size: 42,
+            }],
+        })
+    }
+}
+
+#[test]
+fn typed_archive_plugin_receives_archive_request_and_returns_archive_result_through_abi() {
+    let request = TypedRequest::Archive(ArchiveRequest::Browse {
+        archive: "backup.zip".into(),
+    });
+    let raw = request.to_raw().unwrap();
+    let harness = Harness::with_typed_archive_plugin(DomainShapedArchivePlugin);
+
+    harness.start(raw.kind, &raw.payload);
+    let completion = harness
+        .completion
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+
+    assert_eq!(completion.status, Status::OK);
+    assert_eq!(
+        OperationResult::from_raw(&request, completion.payload).unwrap(),
+        OperationResult::Archive(ArchiveResult::Browse {
+            entries: vec![ArchiveEntry {
+                path: std::path::PathBuf::from("backup.zip").join("entry"),
+                kind: ArchiveEntryKind::File,
+                size: 42,
+            }],
+        })
+    );
+}
+
+#[test]
+fn typed_archive_adapter_rejects_location_before_the_archive_interface() {
+    let request = TypedRequest::Location(LocationRequest::Connect {
+        connection: LocationConnection {
+            host: "files.example.test".into(),
+            port: 21,
+            security: Security::Plain,
+            mode: DataMode::Passive,
+            username: "guest".into(),
+            password: "guest".into(),
+            additional_trust_root: Vec::new(),
+        },
+    });
+    let raw = request.to_raw().unwrap();
+    let harness = Harness::with_typed_archive_plugin(DomainShapedArchivePlugin);
+
+    harness.start(raw.kind, &raw.payload);
+    let completion = harness
+        .completion
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+
+    assert_eq!(completion.status, Status::UNSUPPORTED);
+    assert_eq!(completion.error, b"unsupported archive operation");
 }
 
 impl Drop for Harness {

@@ -15,11 +15,8 @@ use std::{
 
 use aardvark_plugin_api::{HostApi, PluginApi, ProgressUnit, Status, capability};
 use aardvark_plugin_sdk::{
-    AbiAdapter, CancellationToken, Plugin, PluginError, Reporter, Request,
-    typed::{
-        self, ArchiveEntry as TypedArchiveEntry, ArchiveEntryKind, ArchiveRequest, ArchiveResult,
-        OperationResult,
-    },
+    AbiAdapter, CancellationToken, PluginError, Reporter, TypedArchivePlugin,
+    typed::{ArchiveEntry as TypedArchiveEntry, ArchiveEntryKind, ArchiveRequest, ArchiveResult},
 };
 use cap_primitives::fs::FollowSymlinks;
 use cap_std::{
@@ -1128,41 +1125,25 @@ impl Drop for TemporaryArchive {
     }
 }
 
-#[cfg(unix)]
-pub fn encode_native_path(path: &Path) -> Vec<u8> {
-    use std::os::unix::ffi::OsStrExt;
-    path.as_os_str().as_bytes().to_vec()
-}
-
-#[cfg(windows)]
-pub fn encode_native_path(path: &Path) -> Vec<u8> {
-    use std::os::windows::ffi::OsStrExt;
-    path.as_os_str()
-        .encode_wide()
-        .flat_map(u16::to_le_bytes)
-        .collect()
-}
-
 #[derive(Default)]
 pub struct ArchivePlugin {
     service: ArchiveService,
 }
 
-impl Plugin for ArchivePlugin {
+impl TypedArchivePlugin for ArchivePlugin {
     fn run(
         &self,
-        request: Request,
+        request: ArchiveRequest,
         cancellation: CancellationToken,
         reporter: Reporter,
-    ) -> Result<Vec<u8>, PluginError> {
-        let request = typed::Request::from_raw(request)?;
-        let result = match request {
-            typed::Request::Archive(ArchiveRequest::Browse { archive }) => {
+    ) -> Result<ArchiveResult, PluginError> {
+        match request {
+            ArchiveRequest::Browse { archive } => {
                 let entries = self
                     .service
                     .browse(&archive, &cancellation)
                     .map_err(plugin_error)?;
-                OperationResult::Archive(ArchiveResult::Browse {
+                Ok(ArchiveResult::Browse {
                     entries: entries
                         .into_iter()
                         .map(|entry| TypedArchiveEntry {
@@ -1176,29 +1157,22 @@ impl Plugin for ArchivePlugin {
                         .collect(),
                 })
             }
-            typed::Request::Archive(ArchiveRequest::Extract {
+            ArchiveRequest::Extract {
                 archive,
                 destination,
-            }) => {
+            } => {
                 self.service
                     .extract(&archive, &destination, &cancellation, &reporter)
                     .map_err(plugin_error)?;
-                OperationResult::Archive(ArchiveResult::Completed)
+                Ok(ArchiveResult::Completed)
             }
-            typed::Request::Archive(ArchiveRequest::Create { source, archive }) => {
+            ArchiveRequest::Create { source, archive } => {
                 self.service
                     .create(&source, &archive, &cancellation, &reporter)
                     .map_err(plugin_error)?;
-                OperationResult::Archive(ArchiveResult::Completed)
+                Ok(ArchiveResult::Completed)
             }
-            typed::Request::Location(_) => {
-                return Err(PluginError::new(
-                    Status::UNSUPPORTED,
-                    "unsupported archive operation",
-                ));
-            }
-        };
-        result.to_raw()
+        }
     }
 }
 
@@ -1230,7 +1204,8 @@ pub unsafe extern "C" fn aardvark_plugin_entry_v0(host: *const HostApi) -> *cons
     }
     std::panic::catch_unwind(|| {
         *API.get_or_init(|| {
-            AbiAdapter::export(PLUGIN_ID, CAPABILITIES, ArchivePlugin::default()) as usize
+            AbiAdapter::export_typed_archive(PLUGIN_ID, CAPABILITIES, ArchivePlugin::default())
+                as usize
         }) as *const PluginApi
     })
     .unwrap_or(std::ptr::null())

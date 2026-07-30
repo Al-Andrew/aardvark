@@ -232,6 +232,20 @@ pub trait TypedLocationPlugin: Send + Sync + 'static {
     ) -> Result<typed::LocationResult, PluginError>;
 }
 
+/// Native-plugin implementation interface for archive domain operations.
+///
+/// The ABI adapter owns operation numbers, payload versions, positional
+/// fields, native-path translation, and result encoding. Implementations
+/// receive only owned, domain-shaped values.
+pub trait TypedArchivePlugin: Send + Sync + 'static {
+    fn run(
+        &self,
+        request: typed::ArchiveRequest,
+        cancellation: CancellationToken,
+        reporter: Reporter,
+    ) -> Result<typed::ArchiveResult, PluginError>;
+}
+
 struct TypedLocationPluginAdapter<T>(T);
 
 impl<T: TypedLocationPlugin> Plugin for TypedLocationPluginAdapter<T> {
@@ -248,6 +262,25 @@ impl<T: TypedLocationPlugin> Plugin for TypedLocationPluginAdapter<T> {
             ));
         };
         typed::OperationResult::Location(self.0.run(request, cancellation, reporter)?).to_raw()
+    }
+}
+
+struct TypedArchivePluginAdapter<T>(T);
+
+impl<T: TypedArchivePlugin> Plugin for TypedArchivePluginAdapter<T> {
+    fn run(
+        &self,
+        request: Request,
+        cancellation: CancellationToken,
+        reporter: Reporter,
+    ) -> Result<Vec<u8>, PluginError> {
+        let typed::Request::Archive(request) = typed::Request::from_raw(request)? else {
+            return Err(PluginError::new(
+                Status::UNSUPPORTED,
+                "unsupported archive operation",
+            ));
+        };
+        typed::OperationResult::Archive(self.0.run(request, cancellation, reporter)?).to_raw()
     }
 }
 
@@ -292,6 +325,16 @@ impl AbiAdapter {
         plugin: impl TypedLocationPlugin,
     ) -> *const PluginApi {
         Self::export(plugin_id, capabilities, TypedLocationPluginAdapter(plugin))
+    }
+
+    /// Leak an adapter that translates stable archive ABI operations to typed
+    /// requests and results before calling the plugin implementation.
+    pub fn export_typed_archive(
+        plugin_id: &str,
+        capabilities: u64,
+        plugin: impl TypedArchivePlugin,
+    ) -> *const PluginApi {
+        Self::export(plugin_id, capabilities, TypedArchivePluginAdapter(plugin))
     }
 
     #[allow(unsafe_code)]

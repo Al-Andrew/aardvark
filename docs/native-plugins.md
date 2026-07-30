@@ -42,10 +42,11 @@ rename, and delete) and archive operations (browse, extract, and create).
 Translation owns the v0 operation numbers, payload version, positional fields,
 and result triples; Rust values remain on their side of the FFI seam.
 Location implementations can implement `TypedLocationPlugin` and export
-through `AbiAdapter::export_typed_location`, so the stable ABI adapter
-performs translation before invoking implementation code. The raw `Plugin`
-interface remains available for adapters that have not migrated, including
-the bundled archive plugin.
+through `AbiAdapter::export_typed_location`; archive implementations can use
+`TypedArchivePlugin` and `AbiAdapter::export_typed_archive`. In both cases the
+stable ABI adapter performs translation before invoking implementation code.
+The raw `Plugin` interface remains available for adapters that have not
+migrated.
 
 `Request::to_raw` and `Request::from_raw` preserve the frozen v0 bytes. The raw
 `aardvark-plugin-api` structures and SDK `Request`/`wire` interfaces remain
