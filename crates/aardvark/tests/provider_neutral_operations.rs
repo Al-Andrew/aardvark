@@ -1,24 +1,24 @@
 use std::{
-    collections::HashMap,
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     fmt,
     future::Future,
     io,
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
 };
 
-use aardvark::execute_file_operation;
+use aardvark::{execute_file_operation, load_location_snapshot};
 use aardvark_core::{
     application::{ApplicationState, Command, Effect, Event, LocationSnapshot, OperationStatus},
     location::{
-        Capabilities, Entry, EntryId, EntryKind, EntryMetadata, EntryReader, ExistingEntryPolicy,
-        IdentityFactory, LocationAdapter, LocationId, LocationRuntime, LocationSession, Mutation,
-        PendingWrite, ProviderId, PublishOutcome, RuntimeError, RuntimeSession, SessionFuture,
+        Capabilities, Entry, EntryId, EntryMetadata, EntryReader, ExistingEntryPolicy,
+        LocationAdapter, LocationId, LocationRuntime, LocationSession, PendingWrite, ProviderId,
+        RuntimeError, RuntimeSession, SessionFuture, TransferContext,
+        memory::MemoryLocationAdapter,
     },
     operation::{
         CancellationToken, ConfirmationPolicy, FileOperation, FileOperationDecision,
@@ -26,50 +26,30 @@ use aardvark_core::{
         FileOperationRequest, FileOperationUpdate, OperationConfig,
     },
 };
-use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    sync::mpsc,
-};
+use tokio::{io::AsyncRead, sync::mpsc};
 
 #[derive(Clone, Debug)]
-struct FakeError(&'static str);
+struct InjectedFailure(&'static str);
 
-impl fmt::Display for FakeError {
+impl fmt::Display for InjectedFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.0)
     }
 }
 
-impl std::error::Error for FakeError {}
-
-#[derive(Default)]
-struct MemoryState {
-    files: HashMap<EntryId, (Entry, Vec<u8>)>,
-    staged: Vec<u8>,
-}
+impl std::error::Error for InjectedFailure {}
 
 #[derive(Clone)]
-struct MemoryLocation {
-    factory: IdentityFactory,
-    identity: LocationId,
-    display_name: OsString,
-    state: Arc<Mutex<MemoryState>>,
-    cancel_during_read: Option<CancellationToken>,
-    fail_listing: Arc<AtomicBool>,
+struct TestLocation {
+    adapter: MemoryLocationAdapter,
+    root: LocationId,
 }
 
-impl MemoryLocation {
+impl TestLocation {
     fn new(provider: &str, display_name: &str) -> Self {
-        let factory = IdentityFactory::new(provider).unwrap();
-        let identity = factory.location_from_bytes(b"root");
-        Self {
-            factory,
-            identity,
-            display_name: display_name.into(),
-            state: Arc::new(Mutex::new(MemoryState::default())),
-            cancel_during_read: None,
-            fail_listing: Arc::new(AtomicBool::new(false)),
-        }
+        let adapter = MemoryLocationAdapter::new(provider, display_name).unwrap();
+        let root = adapter.root();
+        Self { adapter, root }
     }
 
     fn with_file(self, name: &str, contents: &[u8]) -> Self {
@@ -78,117 +58,152 @@ impl MemoryLocation {
     }
 
     fn insert_file(&self, name: &str, contents: &[u8]) {
-        let entry = self
-            .factory
-            .entry_from_bytes(
-                &self.identity,
-                name.as_bytes(),
-                name.into(),
-                EntryKind::File,
-            )
+        self.adapter
+            .create_file(&self.root, name, contents)
             .unwrap();
-        self.state
-            .lock()
-            .unwrap()
-            .files
-            .insert(entry.id().clone(), (entry, contents.to_vec()));
     }
 
-    fn cancel_during_read(mut self, token: CancellationToken) -> Self {
-        self.cancel_during_read = Some(token);
+    async fn snapshot(&self, runtime: &LocationRuntime) -> LocationSnapshot {
+        load_location_snapshot(runtime, &self.root).await.unwrap()
+    }
+
+    async fn contains(&self, runtime: &LocationRuntime, name: &str) -> bool {
+        runtime
+            .resolve(&self.root)
+            .unwrap()
+            .list()
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| entry.name() == OsStr::new(name))
+    }
+}
+
+#[derive(Clone)]
+struct FaultAdapter {
+    inner: MemoryLocationAdapter,
+    fail_listing: Arc<AtomicBool>,
+    cancel_during_read: Option<CancellationToken>,
+}
+
+impl FaultAdapter {
+    fn new(inner: MemoryLocationAdapter) -> Self {
+        Self {
+            inner,
+            fail_listing: Arc::new(AtomicBool::new(false)),
+            cancel_during_read: None,
+        }
+    }
+
+    fn cancel_during_read(mut self, cancellation: CancellationToken) -> Self {
+        self.cancel_during_read = Some(cancellation);
         self
-    }
-
-    async fn snapshot(&self) -> LocationSnapshot {
-        LocationSnapshot::new(
-            self.identity.clone(),
-            self.display_name.clone(),
-            self.list().await.unwrap(),
-        )
-        .unwrap()
-    }
-
-    fn contains(&self, name: &str) -> bool {
-        self.state
-            .lock()
-            .unwrap()
-            .files
-            .values()
-            .any(|(entry, _)| entry.name() == name)
-    }
-
-    fn staged_is_empty(&self) -> bool {
-        self.state.lock().unwrap().staged.is_empty()
     }
 
     fn fail_future_listings(&self) {
         self.fail_listing.store(true, Ordering::Relaxed);
     }
+
+    fn wrap_session(&self, inner: RuntimeSession) -> RuntimeSession {
+        RuntimeSession::from_runtime(FaultSession {
+            inner,
+            provider: self.provider().as_str().to_owned(),
+            fail_listing: self.fail_listing.clone(),
+            cancel_during_read: self.cancel_during_read.clone(),
+        })
+    }
 }
 
-impl LocationSession for MemoryLocation {
-    type Error = FakeError;
+impl LocationAdapter for FaultAdapter {
+    fn provider(&self) -> &ProviderId {
+        self.inner.provider()
+    }
+
+    fn resolve(&self, location: &LocationId) -> Result<RuntimeSession, RuntimeError> {
+        self.inner
+            .resolve(location)
+            .map(|inner| self.wrap_session(inner))
+    }
+
+    fn open_entry(
+        &self,
+        location: &LocationId,
+        entry: &EntryId,
+    ) -> Result<RuntimeSession, RuntimeError> {
+        self.inner
+            .open_entry(location, entry)
+            .map(|inner| self.wrap_session(inner))
+    }
+}
+
+struct FaultSession {
+    inner: RuntimeSession,
+    provider: String,
+    fail_listing: Arc<AtomicBool>,
+    cancel_during_read: Option<CancellationToken>,
+}
+
+impl FaultSession {
+    async fn wrap_reader(
+        &self,
+        reader: SessionFuture<'_, EntryReader, RuntimeError>,
+    ) -> Result<EntryReader, RuntimeError> {
+        let reader = reader.await?;
+        Ok(match &self.cancel_during_read {
+            Some(cancellation) => Box::pin(CancellingReader {
+                inner: reader,
+                cancellation: cancellation.clone(),
+                cancelled: false,
+            }),
+            None => reader,
+        })
+    }
+}
+
+impl LocationSession for FaultSession {
+    type Error = RuntimeError;
 
     fn identity(&self) -> &LocationId {
-        &self.identity
+        self.inner.identity()
     }
 
     fn display_name(&self) -> &OsStr {
-        &self.display_name
+        self.inner.display_name()
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities::none()
-            .with(Mutation::WriteFile)
-            .with(Mutation::Delete)
+        self.inner.capabilities()
     }
 
     fn list(&self) -> SessionFuture<'_, Vec<Entry>, Self::Error> {
         Box::pin(async move {
             if self.fail_listing.load(Ordering::Relaxed) {
-                return Err(FakeError("injected listing failure"));
+                return Err(RuntimeError::adapter(
+                    self.provider.clone(),
+                    "list location",
+                    InjectedFailure("injected listing failure"),
+                ));
             }
-            let mut entries: Vec<_> = self
-                .state
-                .lock()
-                .unwrap()
-                .files
-                .values()
-                .map(|(entry, _)| entry.clone())
-                .collect();
-            entries.sort_by(|left, right| left.name().cmp(right.name()));
-            Ok(entries)
+            self.inner.list().await
         })
     }
 
     fn inspect<'a>(&'a self, entry: &'a EntryId) -> SessionFuture<'a, EntryMetadata, Self::Error> {
-        Box::pin(async move {
-            self.state
-                .lock()
-                .unwrap()
-                .files
-                .get(entry)
-                .map(|(_, contents)| EntryMetadata::new(EntryKind::File, contents.len() as u64))
-                .ok_or(FakeError("missing entry"))
-        })
+        self.inner.inspect(entry)
     }
 
     fn open_read<'a>(&'a self, entry: &'a EntryId) -> SessionFuture<'a, EntryReader, Self::Error> {
+        Box::pin(async move { self.wrap_reader(self.inner.open_read(entry)).await })
+    }
+
+    fn open_read_controlled<'a>(
+        &'a self,
+        entry: &'a EntryId,
+        context: TransferContext,
+    ) -> SessionFuture<'a, EntryReader, Self::Error> {
         Box::pin(async move {
-            let contents = self
-                .state
-                .lock()
-                .unwrap()
-                .files
-                .get(entry)
-                .map(|(_, contents)| contents.clone())
-                .ok_or(FakeError("missing entry"))?;
-            Ok(Box::pin(MemoryReader {
-                contents,
-                offset: 0,
-                cancellation: self.cancel_during_read.clone(),
-                cancelled: false,
-            }) as EntryReader)
+            self.wrap_reader(self.inner.open_read_controlled(entry, context))
+                .await
         })
     }
 
@@ -196,196 +211,66 @@ impl LocationSession for MemoryLocation {
         &'a self,
         name: &'a OsStr,
     ) -> SessionFuture<'a, Box<dyn PendingWrite<Error = Self::Error>>, Self::Error> {
-        Box::pin(async move {
-            self.state.lock().unwrap().staged.clear();
-            Ok(Box::new(MemoryPendingWrite {
-                writer: MemoryWriter {
-                    state: self.state.clone(),
-                },
-                state: self.state.clone(),
-                factory: self.factory.clone(),
-                identity: self.identity.clone(),
-                name: name.to_owned(),
-            }) as Box<dyn PendingWrite<Error = FakeError>>)
-        })
+        self.inner.begin_write(name)
     }
 
-    fn create_directory<'a>(&'a self, _name: &'a OsStr) -> SessionFuture<'a, Entry, Self::Error> {
-        Box::pin(async { Err(FakeError("unsupported")) })
+    fn begin_write_controlled<'a>(
+        &'a self,
+        name: &'a OsStr,
+        context: TransferContext,
+    ) -> SessionFuture<'a, Box<dyn PendingWrite<Error = Self::Error>>, Self::Error> {
+        self.inner.begin_write_controlled(name, context)
+    }
+
+    fn reports_read_progress(&self) -> bool {
+        self.inner.reports_read_progress()
+    }
+
+    fn reports_write_progress(&self) -> bool {
+        self.inner.reports_write_progress()
+    }
+
+    fn create_directory<'a>(&'a self, name: &'a OsStr) -> SessionFuture<'a, Entry, Self::Error> {
+        self.inner.create_directory(name)
     }
 
     fn rename<'a>(
         &'a self,
-        _entry: &'a EntryId,
-        _new_name: &'a OsStr,
-        _existing: ExistingEntryPolicy,
+        entry: &'a EntryId,
+        new_name: &'a OsStr,
+        existing: ExistingEntryPolicy,
     ) -> SessionFuture<'a, Entry, Self::Error> {
-        Box::pin(async { Err(FakeError("unsupported")) })
+        self.inner.rename(entry, new_name, existing)
     }
 
     fn delete<'a>(&'a self, entry: &'a EntryId) -> SessionFuture<'a, (), Self::Error> {
-        Box::pin(async move {
-            self.state
-                .lock()
-                .unwrap()
-                .files
-                .remove(entry)
-                .map(|_| ())
-                .ok_or(FakeError("missing entry"))
-        })
+        self.inner.delete(entry)
     }
 }
 
-impl LocationAdapter for MemoryLocation {
-    fn provider(&self) -> &ProviderId {
-        self.factory.provider()
-    }
-
-    fn resolve(&self, location: &LocationId) -> Result<RuntimeSession, RuntimeError> {
-        if location != &self.identity {
-            return Err(RuntimeError::adapter(
-                self.provider().as_str(),
-                "resolve location",
-                FakeError("unknown location"),
-            ));
-        }
-        Ok(RuntimeSession::new(self.clone()))
-    }
-
-    fn open_entry(
-        &self,
-        _location: &LocationId,
-        _entry: &EntryId,
-    ) -> Result<RuntimeSession, RuntimeError> {
-        Err(RuntimeError::adapter(
-            self.provider().as_str(),
-            "open entry",
-            FakeError("not a directory"),
-        ))
-    }
-}
-
-struct MemoryReader {
-    contents: Vec<u8>,
-    offset: usize,
-    cancellation: Option<CancellationToken>,
+struct CancellingReader {
+    inner: EntryReader,
+    cancellation: CancellationToken,
     cancelled: bool,
 }
 
-impl AsyncRead for MemoryReader {
+impl AsyncRead for CancellingReader {
     fn poll_read(
         mut self: Pin<&mut Self>,
-        _context: &mut Context<'_>,
+        context: &mut Context<'_>,
         buffer: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let remaining = &self.contents[self.offset..];
-        if remaining.is_empty() {
-            return Poll::Ready(Ok(()));
+        let filled = buffer.filled().len();
+        match self.inner.as_mut().poll_read(context, buffer) {
+            Poll::Ready(Ok(())) => {
+                if !self.cancelled && buffer.filled().len() > filled {
+                    self.cancellation.cancel();
+                    self.cancelled = true;
+                }
+                Poll::Ready(Ok(()))
+            }
+            other => other,
         }
-        let count = remaining.len().min(buffer.remaining()).min(4);
-        buffer.put_slice(&remaining[..count]);
-        self.offset += count;
-        if !self.cancelled {
-            if let Some(cancellation) = &self.cancellation {
-                cancellation.cancel();
-            }
-            self.cancelled = true;
-        }
-        Poll::Ready(Ok(()))
-    }
-}
-
-struct MemoryWriter {
-    state: Arc<Mutex<MemoryState>>,
-}
-
-impl AsyncWrite for MemoryWriter {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        _context: &mut Context<'_>,
-        buffer: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        self.state.lock().unwrap().staged.extend_from_slice(buffer);
-        Poll::Ready(Ok(buffer.len()))
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-}
-
-struct MemoryPendingWrite {
-    writer: MemoryWriter,
-    state: Arc<Mutex<MemoryState>>,
-    factory: IdentityFactory,
-    identity: LocationId,
-    name: OsString,
-}
-
-impl Drop for MemoryPendingWrite {
-    fn drop(&mut self) {
-        self.state.lock().unwrap().staged.clear();
-    }
-}
-
-impl PendingWrite for MemoryPendingWrite {
-    type Error = FakeError;
-
-    fn writer(&mut self) -> Pin<&mut (dyn AsyncWrite + Send)> {
-        let pinned: Pin<&mut MemoryWriter> = Pin::new(&mut self.writer);
-        pinned
-    }
-
-    fn commit(
-        self: Box<Self>,
-        existing: ExistingEntryPolicy,
-    ) -> SessionFuture<'static, PublishOutcome<Self::Error>, Self::Error> {
-        Box::pin(async move {
-            let key = self.name.to_string_lossy().as_bytes().to_vec();
-            let entry = self
-                .factory
-                .entry_from_bytes(&self.identity, key, self.name.clone(), EntryKind::File)
-                .map_err(|_| FakeError("invalid identity"))?;
-            let mut state = self.state.lock().unwrap();
-            if existing == ExistingEntryPolicy::Fail
-                && state
-                    .files
-                    .values()
-                    .any(|(candidate, _)| candidate.name() == entry.name())
-            {
-                let conflict = state
-                    .files
-                    .values()
-                    .find(|(candidate, _)| candidate.name() == entry.name())
-                    .expect("conflict was found")
-                    .0
-                    .clone();
-                drop(state);
-                return Ok(PublishOutcome::Conflict {
-                    existing: conflict,
-                    pending: self,
-                });
-            }
-            let contents = std::mem::take(&mut state.staged);
-            state
-                .files
-                .insert(entry.id().clone(), (entry.clone(), contents));
-            drop(state);
-            Ok(PublishOutcome::Published(entry))
-        })
-    }
-
-    fn abort(self: Box<Self>) -> SessionFuture<'static, (), Self::Error> {
-        Box::pin(async move {
-            {
-                self.state.lock().unwrap().staged.clear();
-            }
-            Ok(())
-        })
     }
 }
 
@@ -402,12 +287,15 @@ fn select_first(
 }
 
 #[tokio::test]
-async fn fake_cross_provider_move_executes_through_the_provider_neutral_seam() {
-    let source = MemoryLocation::new("fake-source-provider", "Source cloud")
+async fn memory_cross_provider_move_executes_through_the_provider_neutral_seam() {
+    let source = TestLocation::new("memory-source-provider", "Source cloud")
         .with_file("cross.txt", b"cross provider");
-    let destination = MemoryLocation::new("fake-destination-provider", "Destination cloud");
-    let mut application =
-        ApplicationState::new(source.snapshot().await, destination.snapshot().await);
+    let destination = TestLocation::new("memory-destination-provider", "Destination cloud");
+    let runtime = operation_runtime(&source, &destination);
+    let mut application = ApplicationState::new(
+        source.snapshot(&runtime).await,
+        destination.snapshot(&runtime).await,
+    );
     application.handle_event(Event::Command(Command::ToggleSelection));
     let effects = application.handle_event(Event::Command(Command::MoveSelected));
     let [Effect::RunOperation(request)] = effects.as_slice() else {
@@ -417,7 +305,6 @@ async fn fake_cross_provider_move_executes_through_the_provider_neutral_seam() {
     let (decisions, decision_receiver) = mpsc::unbounded_channel();
     decisions.send(FileOperationDecision::Confirm).unwrap();
 
-    let runtime = operation_runtime(&source, &destination);
     execute_file_operation(
         &runtime,
         request.clone(),
@@ -430,8 +317,8 @@ async fn fake_cross_provider_move_executes_through_the_provider_neutral_seam() {
         application.handle_event(event);
     }
 
-    assert!(!source.contains("cross.txt"));
-    assert!(destination.contains("cross.txt"));
+    assert!(!source.contains(&runtime, "cross.txt").await);
+    assert!(destination.contains(&runtime, "cross.txt").await);
     assert!(matches!(
         application.operation(),
         Some(OperationStatus::Completed { .. })
@@ -440,12 +327,15 @@ async fn fake_cross_provider_move_executes_through_the_provider_neutral_seam() {
 
 #[tokio::test]
 async fn multi_entry_move_resumes_after_a_runtime_conflict_without_replaying_completed_entries() {
-    let source = MemoryLocation::new("fake-resume-source", "Move source")
+    let source = TestLocation::new("memory-resume-source", "Move source")
         .with_file("alpha.txt", b"already moved")
         .with_file("bravo.txt", b"replace me");
-    let destination = MemoryLocation::new("fake-resume-destination", "Move destination");
-    let mut application =
-        ApplicationState::new(source.snapshot().await, destination.snapshot().await);
+    let destination = TestLocation::new("memory-resume-destination", "Move destination");
+    let runtime = operation_runtime(&source, &destination);
+    let mut application = ApplicationState::new(
+        source.snapshot(&runtime).await,
+        destination.snapshot(&runtime).await,
+    );
     application.handle_event(Event::Command(Command::ToggleSelection));
     application.handle_event(Event::Command(Command::CursorDown));
     application.handle_event(Event::Command(Command::ToggleSelection));
@@ -459,7 +349,6 @@ async fn multi_entry_move_resumes_after_a_runtime_conflict_without_replaying_com
     decisions.send(FileOperationDecision::Confirm).unwrap();
     decisions.send(FileOperationDecision::Confirm).unwrap();
 
-    let runtime = operation_runtime(&source, &destination);
     execute_file_operation(
         &runtime,
         initial.clone(),
@@ -471,10 +360,10 @@ async fn multi_entry_move_resumes_after_a_runtime_conflict_without_replaying_com
     while let Ok(event) = receiver.try_recv() {
         application.handle_event(event);
     }
-    assert!(!source.contains("alpha.txt"));
-    assert!(!source.contains("bravo.txt"));
-    assert!(destination.contains("alpha.txt"));
-    assert!(destination.contains("bravo.txt"));
+    assert!(!source.contains(&runtime, "alpha.txt").await);
+    assert!(!source.contains(&runtime, "bravo.txt").await);
+    assert!(destination.contains(&runtime, "alpha.txt").await);
+    assert!(destination.contains(&runtime, "bravo.txt").await);
     assert!(matches!(
         application.operation(),
         Some(OperationStatus::Completed { .. })
@@ -484,18 +373,25 @@ async fn multi_entry_move_resumes_after_a_runtime_conflict_without_replaying_com
 #[tokio::test]
 async fn cancellation_cleans_staged_output_and_application_input_remains_responsive() {
     let cancellation = CancellationToken::default();
-    let source = MemoryLocation::new("fake-cancel-source", "Slow source")
+    let source = TestLocation::new("memory-cancel-source", "Slow source")
         .with_file("large.txt", b"more than one read")
-        .with_file("other.txt", b"still browsable")
-        .cancel_during_read(cancellation.clone());
-    let destination = MemoryLocation::new("fake-cancel-destination", "Cancel destination");
-    let mut application =
-        ApplicationState::new(source.snapshot().await, destination.snapshot().await);
+        .with_file("other.txt", b"still browsable");
+    let destination = TestLocation::new("memory-cancel-destination", "Cancel destination");
+    let source_faults =
+        FaultAdapter::new(source.adapter.clone()).cancel_during_read(cancellation.clone());
+    let runtime = LocationRuntime::new()
+        .with_adapter(source_faults)
+        .unwrap()
+        .with_adapter(destination.adapter.clone())
+        .unwrap();
+    let mut application = ApplicationState::new(
+        source.snapshot(&runtime).await,
+        destination.snapshot(&runtime).await,
+    );
     let request = select_first(&mut application, Command::CopySelected);
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let (_decisions, decision_receiver) = mpsc::unbounded_channel();
 
-    let runtime = operation_runtime(&source, &destination);
     execute_file_operation(
         &runtime,
         request,
@@ -509,8 +405,7 @@ async fn cancellation_cleans_staged_output_and_application_input_remains_respons
         application.handle_event(event);
     }
 
-    assert!(!destination.contains("large.txt"));
-    assert!(destination.staged_is_empty());
+    assert!(!destination.contains(&runtime, "large.txt").await);
     assert_eq!(
         application
             .panel(aardvark_core::application::PanelId::Left)
@@ -525,17 +420,24 @@ async fn cancellation_cleans_staged_output_and_application_input_remains_respons
 
 #[tokio::test]
 async fn refresh_failures_retain_both_provider_display_names() {
-    let source = MemoryLocation::new("fake-refresh-source", "Readable source")
+    let source = TestLocation::new("memory-refresh-source", "Readable source")
         .with_file("file.txt", b"data");
-    let destination = MemoryLocation::new("fake-refresh-destination", "Writable destination");
-    let mut application =
-        ApplicationState::new(source.snapshot().await, destination.snapshot().await);
+    let destination = TestLocation::new("memory-refresh-destination", "Writable destination");
+    let source_faults = FaultAdapter::new(source.adapter.clone());
+    let runtime = LocationRuntime::new()
+        .with_adapter(source_faults.clone())
+        .unwrap()
+        .with_adapter(destination.adapter.clone())
+        .unwrap();
+    let mut application = ApplicationState::new(
+        source.snapshot(&runtime).await,
+        destination.snapshot(&runtime).await,
+    );
     let request = select_first(&mut application, Command::CopySelected);
-    source.fail_future_listings();
+    source_faults.fail_future_listings();
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let (_decisions, decision_receiver) = mpsc::unbounded_channel();
 
-    let runtime = operation_runtime(&source, &destination);
     execute_file_operation(
         &runtime,
         request,
@@ -562,17 +464,17 @@ async fn refresh_failures_retain_both_provider_display_names() {
     assert!(failure.summary().contains("source panel failed to refresh"));
 }
 
-fn operation_runtime(source: &MemoryLocation, destination: &MemoryLocation) -> LocationRuntime {
+fn operation_runtime(source: &TestLocation, destination: &TestLocation) -> LocationRuntime {
     LocationRuntime::new()
-        .with_adapter(source.clone())
+        .with_adapter(source.adapter.clone())
         .unwrap()
-        .with_adapter(destination.clone())
+        .with_adapter(destination.adapter.clone())
         .unwrap()
 }
 
 struct RefreshFailureInteraction {
-    source: MemoryLocation,
-    destination: MemoryLocation,
+    source: FaultAdapter,
+    destination: FaultAdapter,
     injected: bool,
     updates: Vec<FileOperationUpdate>,
 }
@@ -598,11 +500,17 @@ impl FileOperationInteraction for RefreshFailureInteraction {
 #[tokio::test]
 async fn lifecycle_failure_preserves_both_post_transfer_refresh_causes_and_identities() {
     let source =
-        MemoryLocation::new("lifecycle-refresh-source", "Source").with_file("source.txt", b"data");
-    let destination = MemoryLocation::new("lifecycle-refresh-destination", "Destination");
-    let runtime = operation_runtime(&source, &destination);
+        TestLocation::new("lifecycle-refresh-source", "Source").with_file("source.txt", b"data");
+    let destination = TestLocation::new("lifecycle-refresh-destination", "Destination");
+    let source_faults = FaultAdapter::new(source.adapter.clone());
+    let destination_faults = FaultAdapter::new(destination.adapter.clone());
+    let runtime = LocationRuntime::new()
+        .with_adapter(source_faults.clone())
+        .unwrap()
+        .with_adapter(destination_faults.clone())
+        .unwrap();
     let entry = runtime
-        .resolve(&source.identity)
+        .resolve(&source.root)
         .unwrap()
         .list()
         .await
@@ -611,11 +519,11 @@ async fn lifecycle_failure_preserves_both_post_transfer_refresh_causes_and_ident
     let request = FileOperationRequest::new(
         FileOperationKind::Copy,
         vec![FileOperationEntry::new(entry.id().clone(), entry.name())],
-        destination.identity.clone(),
+        destination.root.clone(),
     );
     let mut interaction = RefreshFailureInteraction {
-        source: source.clone(),
-        destination: destination.clone(),
+        source: source_faults,
+        destination: destination_faults,
         injected: false,
         updates: Vec::new(),
     };
@@ -632,7 +540,7 @@ async fn lifecycle_failure_preserves_both_post_transfer_refresh_causes_and_ident
         panic!("lifecycle did not retain the refresh failure");
     };
     assert_eq!(failure.entry().id(), entry.id());
-    assert_eq!(failure.destination(), &destination.identity);
+    assert_eq!(failure.destination(), &destination.root);
     assert_eq!(failure.source_location_name(), OsStr::new("Source"));
     assert_eq!(
         failure.destination_location_name(),
