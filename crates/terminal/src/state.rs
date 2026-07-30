@@ -225,7 +225,11 @@ impl TerminalState for TerminalStateEngine {
                 let cell = indexed.cell;
                 let mut text = String::new();
                 if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                    text.push(cell.c);
+                    // Alacritty stores a horizontal tab in the first grid cell
+                    // spanned by the tab. A snapshot represents display cells,
+                    // so expose that cell as a renderable space rather than
+                    // leaking the control character to UI backends.
+                    text.push(if cell.c == '\t' { ' ' } else { cell.c });
                     if let Some(zero_width) = cell.zerowidth() {
                         text.extend(zero_width);
                     }

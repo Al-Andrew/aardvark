@@ -18,7 +18,12 @@ fn collect_until_exit(
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut output = Vec::new();
     loop {
-        match session.poll_event().expect("session event") {
+        match session.poll_event().unwrap_or_else(|error| {
+            panic!(
+                "PTY layer failed while polling for child exit; output={:?}, error={error}",
+                String::from_utf8_lossy(&output)
+            )
+        }) {
             Some(SessionEvent::Output(bytes)) => output.extend(bytes),
             Some(SessionEvent::Exited(status)) => return (output, status.exit_code()),
             None if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
@@ -28,6 +33,144 @@ fn collect_until_exit(
             ),
         }
     }
+}
+
+fn collect_until_output(
+    session: &mut impl TerminalSession<Error = aardvark_terminal::SessionError>,
+    expected: &str,
+) -> Vec<u8> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut output = Vec::new();
+    loop {
+        match session.poll_event().unwrap_or_else(|error| {
+            panic!(
+                "PTY layer failed while polling for {expected:?} at the configured-shell \
+                 boundary; output={:?}, error={error}",
+                String::from_utf8_lossy(&output)
+            )
+        }) {
+            Some(SessionEvent::Output(bytes)) => {
+                output.extend(bytes);
+                if String::from_utf8_lossy(&output).contains(expected) {
+                    return output;
+                }
+            }
+            Some(SessionEvent::Exited(status)) => panic!(
+                "configured shell exited with status {} before producing {expected:?}; output={:?}",
+                status.exit_code(),
+                String::from_utf8_lossy(&output)
+            ),
+            None if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+            None => panic!(
+                "PTY layer did not produce {expected:?} before deadline; output={:?}",
+                String::from_utf8_lossy(&output)
+            ),
+        }
+    }
+}
+
+#[test]
+fn failed_child_command_keeps_the_same_configured_shell_usable() {
+    let config = ShellConfig {
+        executable: OsString::from("/bin/sh"),
+        environment: [(OsString::from("LC_ALL"), OsString::from("C"))]
+            .into_iter()
+            .collect(),
+        ..ShellConfig::default()
+    };
+    let mut session = PtyTerminalSession::spawn(config, TerminalSize::new(80, 24))
+        .expect("PTY layer failed to spawn configured shell");
+
+    session
+        .try_send_input(b"printf '%s%s:%s\\n' shell -before \"$$\"\r")
+        .expect("PTY layer rejected initial PID command at size 80x24");
+    let before = collect_until_output(&mut session, "shell-before:");
+
+    session
+        .try_send_input(b"git tatu; printf '%s%s:%s\\n' child -status \"$?\"\r")
+        .expect("PTY layer rejected Git failure command at size 80x24");
+    let failure = collect_until_output(&mut session, "child-status:");
+    let failure_text = String::from_utf8_lossy(&failure);
+    assert!(
+        failure_text.contains("git: 'tatu' is not a git command"),
+        "PTY layer did not capture Git's invalid-subcommand failure at size 80x24; output={:?}",
+        failure_text
+    );
+    let child_status = failure_text
+        .split("child-status:")
+        .nth(1)
+        .and_then(|text| text.lines().next())
+        .map(str::trim)
+        .unwrap_or_else(|| {
+            panic!(
+                "PTY layer did not expose the failed child status at size 80x24; \
+                 output={failure_text:?}"
+            )
+        });
+    assert_ne!(
+        child_status, "0",
+        "PTY layer reported the invalid Git child as successful at size 80x24; \
+         child_status={child_status:?}, output={failure_text:?}"
+    );
+
+    session
+        .try_send_input(b"printf '%s%s:%s\\n' shell -after \"$$\"\r")
+        .expect("PTY layer rejected follow-up PID command at size 80x24");
+    let after = collect_until_output(&mut session, "shell-after:");
+
+    let before = String::from_utf8_lossy(&before);
+    let after = String::from_utf8_lossy(&after);
+    let before_pid = before
+        .split("shell-before:")
+        .nth(1)
+        .and_then(|text| text.lines().next())
+        .map(str::trim)
+        .unwrap_or_else(|| {
+            panic!(
+                "PTY layer did not expose the initial configured-shell PID at size 80x24; \
+                 output={before:?}"
+            )
+        });
+    let after_pid = after
+        .split("shell-after:")
+        .nth(1)
+        .and_then(|text| text.lines().next())
+        .map(str::trim)
+        .unwrap_or_else(|| {
+            panic!(
+                "PTY layer did not expose the follow-up configured-shell PID at size 80x24; \
+                 output={after:?}"
+            )
+        });
+    assert_eq!(
+        after_pid, before_pid,
+        "PTY layer replaced the configured shell after a failed child at size 80x24; \
+         before_pid={before_pid:?}, after_pid={after_pid:?}, \
+         before_output={before:?}, after_output={after:?}"
+    );
+}
+
+#[test]
+fn configured_shell_exit_is_reported_as_a_lifecycle_event() {
+    let config = ShellConfig {
+        executable: OsString::from("/bin/sh"),
+        ..ShellConfig::default()
+    };
+    let mut session = PtyTerminalSession::spawn(config, TerminalSize::new(80, 24))
+        .expect("PTY layer failed to spawn configured shell");
+
+    session
+        .try_send_input(b"exit 23\r")
+        .expect("PTY layer rejected configured-shell exit command at size 80x24");
+    let (output, exit_code) = collect_until_exit(&mut session);
+
+    assert_eq!(
+        exit_code,
+        23,
+        "PTY layer reported the wrong configured-shell lifecycle status at size 80x24; \
+         actual_status={exit_code}, output={:?}",
+        String::from_utf8_lossy(&output)
+    );
 }
 
 #[test]

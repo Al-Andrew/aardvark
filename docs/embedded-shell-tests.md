@@ -13,6 +13,8 @@ require an interactive desktop or a network service.
 | Wide Unicode cells | `界` and its spacer cell | `界` and its spacer cell | Emulator |
 | Bracketed paste | Production keymap encoding | Production keymap encoding | Input + emulator modes |
 | Cursor visibility and shape | Visible bar cursor | Visible bar cursor | Emulator + renderer |
+| Failed child/session continuity | Git failure and successful follow-up routed through `/bin/sh`; shell PID remains stable | Git failure and successful follow-up routed through PowerShell; shell PID remains stable | Native PTY/ConPTY + composition + emulator + production input + application state + renderer |
+| Configured-shell exit | Status `23` reaches composition and renderer without a panic | Status `23` reaches composition and renderer without a panic | Native PTY/ConPTY + composition + application renderer |
 | Clean child exit | Status `0` reaches the composition | Status `0` reaches the composition | PTY/ConPTY + composition |
 | Forced child exit | Child terminates itself with `SIGKILL` | A sleeping child is terminated during shutdown | PTY/ConPTY lifecycle |
 | Repeated shell creation | Eight PTY lifecycles | Eight ConPTY lifecycles | PTY/ConPTY lifecycle |
@@ -37,6 +39,15 @@ cargo test -p aardvark --test terminal_pipeline
 and run on Windows. `terminal_pipeline` selects the native `/bin/sh` or
 PowerShell fixture. The workspace CI runs all applicable tests on
 `ubuntu-latest` and `windows-latest`.
+
+The platform session tests verify the native adapter boundary directly,
+including the stable configured-shell PID around a failed Git child. The
+application pipeline repeats the failure through `ShellComposition`,
+`TerminalStateEngine`, production `Keymap` routing, `ApplicationState`, and the
+Ratatui renderer. It then exercises panel focus, shell-management commands,
+quit routing, and a successful follow-up command. Configured-shell exit is a
+separate lifecycle scenario at both layers; it is not treated as child-command
+failure recovery.
 
 ## Reading failures
 
