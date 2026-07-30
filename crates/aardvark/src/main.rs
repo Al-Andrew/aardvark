@@ -7,7 +7,7 @@ use std::{
 
 use aardvark::{
     execute_file_operation, execute_navigation, load_local_snapshot,
-    native_locations::production_location_runtime,
+    native_locations::{production_location_runtime, verify_native_plugin_package},
     scripting::{ScriptEffect, ScriptHost},
     shell::{DisabledClipboard, ShellComposition},
 };
@@ -55,11 +55,14 @@ async fn run() -> AppResult<()> {
     let _program = arguments.next();
     let argument = arguments.next();
     if arguments.next().is_some() {
-        return Err("usage: aardvark [--smoke-test]".into());
+        return Err("usage: aardvark [--smoke-test|--package-smoke-test]".into());
     }
     match argument.as_deref() {
         Some(argument) if argument == "--smoke-test" => return smoke_test(),
-        Some(_) => return Err("usage: aardvark [--smoke-test]".into()),
+        Some(argument) if argument == "--package-smoke-test" => {
+            return package_smoke_test();
+        }
+        Some(_) => return Err("usage: aardvark [--smoke-test|--package-smoke-test]".into()),
         None => {}
     }
 
@@ -75,6 +78,23 @@ fn smoke_test() -> AppResult<()> {
     writeln!(output, "Aardvark")?;
     writeln!(output, "Mode: non-interactive smoke test")?;
     writeln!(output, "Location: Local")?;
+    Ok(())
+}
+
+fn package_smoke_test() -> AppResult<()> {
+    let root = match std::env::var_os("AARDVARK_PLUGIN_DIR") {
+        Some(root) => std::path::PathBuf::from(root),
+        None => std::env::current_exe()?
+            .parent()
+            .ok_or("packaged executable has no parent directory")?
+            .join("plugins"),
+    };
+    let plugins = verify_native_plugin_package(&root)?;
+    let mut output = io::stdout().lock();
+    writeln!(output, "Aardvark package: compatible")?;
+    for plugin in plugins {
+        writeln!(output, "Plugin: {plugin}")?;
+    }
     Ok(())
 }
 

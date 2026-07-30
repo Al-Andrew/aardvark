@@ -69,6 +69,30 @@ pub fn load_native_location_runtime(root: &Path) -> Result<LocationRuntime, Nati
     load_native_location_runtime_inner(root, None).map(|(runtime, _)| runtime)
 }
 
+/// Loads and negotiates every native plugin in a packaged plugin directory.
+///
+/// Release packaging uses this stricter check instead of the normal runtime
+/// discovery path, which loads only providers needed by the current session.
+/// Successfully returning proves that every manifest, dynamic library, entry
+/// point, ABI range, plugin ID, and capability declaration agrees with the
+/// packaged host.
+pub fn verify_native_plugin_package(root: &Path) -> Result<Vec<String>, NativeLocationError> {
+    let discovered = discover(root).map_err(NativeLocationError::Host)?;
+    if discovered.is_empty() {
+        return Err(NativeLocationError::EmptyPackage(root.to_owned()));
+    }
+    let mut loaded = Vec::with_capacity(discovered.len());
+    for plugin in discovered {
+        let id = plugin.manifest.id.clone();
+        LoadedPlugin::load(&plugin).map_err(|source| NativeLocationError::PackagePlugin {
+            plugin: id.clone(),
+            source,
+        })?;
+        loaded.push(id);
+    }
+    Ok(loaded)
+}
+
 /// Loads the production native adapters and connects one FTP location.
 ///
 /// The returned identity is opaque and can be handed directly to panels,
@@ -127,7 +151,13 @@ fn load_native_location_runtime_inner(
         if !is_archive && !is_remote {
             continue;
         }
-        let plugin = LoadedPlugin::load(&discovered).map_err(NativeLocationError::Host)?;
+        let plugin_id = discovered.manifest.id.clone();
+        let plugin = LoadedPlugin::load(&discovered).map_err(|source| {
+            NativeLocationError::PackagePlugin {
+                plugin: plugin_id,
+                source,
+            }
+        })?;
         if is_remote {
             let connection = remote_connection
                 .as_ref()
@@ -164,6 +194,11 @@ pub enum NativeLocationError {
         capability: &'static str,
     },
     MissingPlugin(&'static str),
+    EmptyPackage(PathBuf),
+    PackagePlugin {
+        plugin: String,
+        source: HostError,
+    },
 }
 
 impl fmt::Display for NativeLocationError {
@@ -178,6 +213,14 @@ impl fmt::Display for NativeLocationError {
             Self::MissingPlugin(plugin) => {
                 write!(formatter, "native plugin {plugin:?} was not discovered")
             }
+            Self::EmptyPackage(root) => write!(
+                formatter,
+                "packaged plugin directory {} contains no plugin manifests",
+                root.display()
+            ),
+            Self::PackagePlugin { plugin, source } => {
+                write!(formatter, "packaged native plugin {plugin:?}: {source}")
+            }
         }
     }
 }
@@ -188,7 +231,8 @@ impl Error for NativeLocationError {
             Self::Host(source) => Some(source),
             Self::Runtime(source) => Some(source),
             Self::Identity(source) => Some(source),
-            Self::MissingCapability { .. } | Self::MissingPlugin(_) => None,
+            Self::PackagePlugin { source, .. } => Some(source),
+            Self::MissingCapability { .. } | Self::MissingPlugin(_) | Self::EmptyPackage(_) => None,
         }
     }
 }
