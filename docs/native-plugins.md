@@ -18,6 +18,30 @@ The application discovers packaged plugins in a `plugins` directory beside
 the executable. `AARDVARK_PLUGIN_DIR` overrides that root for development and
 custom packaging.
 
+## Compatibility policy
+
+ABI v0 is frozen for development and bundled-provider qualification. It is not
+the promised stable ABI v1. The host and plugin compatibility matrix is:
+
+| Host package | Plugin manifest range | Result |
+| --- | --- | --- |
+| Aardvark 0.1.x (ABI 0) | `min = 0`, `max >= 0` | Negotiated when the runtime table and declared capabilities also validate |
+| Aardvark 0.1.x (ABI 0) | Range excludes ABI 0 | Rejected before the entry point is called |
+| Future ABI 1 host | v0-only plugin (`min = 0`, `max = 0`) | Not promised; the host must explicitly retain a v0 loader for this to work |
+| Future ABI 1 host | v1 plugin | Not defined until ABI v1 is frozen |
+
+The bundled archive, FTP, and SMB plugin manifests currently declare exactly
+`min = 0`, `max = 0`. Their package version is kept in step with the 0.1.0
+host, but compatibility is decided by the ABI range and negotiated tables, not
+by comparing semantic versions. A plugin must not widen its ABI range unless
+it has actually been tested against every claimed revision.
+
+Function tables are append-only within a frozen ABI revision. Existing fields,
+numeric values, payload schemas, ownership rules, and symbols in
+`abi-v0.schema` must not be changed. A breaking contract requires a new entry
+point and ABI revision. ABI v1 will be assigned only after the release gates in
+[Release process and evidence](releasing.md) are complete.
+
 ABI v0 exports `aardvark_plugin_entry_v0`. The stable C declarations are in
 `sdk/include/aardvark_plugin_v0.h`. That header and the Rust ABI metadata are
 generated from the frozen `crates/plugin-api/abi-v0.schema`; a parity test
@@ -40,6 +64,24 @@ completion, and owns the cancellation/completion state.
 
 Required callback and function-pointer slots use nullable C representations.
 Consumers reject null required slots before calling them.
+
+## Trust and crash implications
+
+Install native plugins only from publishers you trust as fully as Aardvark
+itself. Loading a library can execute arbitrary code before ABI negotiation.
+The manifest cannot restrict filesystem, network, process, credential, or
+memory access.
+
+Manifest, dynamic-library, entry-point, ABI, runtime-ID, and capability
+failures are ordinary errors. Package verification and startup diagnostics
+attribute them to the manifest plugin ID. Operation failures retain the
+provider and operation in their error chain. A native access violation,
+segmentation fault, abort, or foreign exception can terminate the whole
+process before Rust can report an error or restore the terminal. Aardvark
+cannot safely continue after memory corruption and does not sandbox or
+automatically restart a native provider. See
+[Release process and evidence](releasing.md) for the crash evidence required
+before a stable release.
 
 ## Typed Rust translation
 

@@ -19,6 +19,18 @@ on a real terminal or network service.
 The native embedded-shell scenarios and their terminal-versus-PTY diagnostics
 are documented in [embedded-shell-tests.md](embedded-shell-tests.md).
 
+Release candidates have an additional artifact boundary:
+
+```sh
+aardvark --package-smoke-test
+```
+
+Run it from the extracted artifact. Unlike the non-interactive application
+smoke test, it discovers and loads every packaged native provider and verifies
+its manifest, dynamic library, entry point, ABI range, runtime ID, and
+capability declaration. Packaging and stable-release evidence are documented
+in [releasing.md](releasing.md).
+
 ## Errors
 
 - Return typed errors from library boundaries. Preserve the source error and
