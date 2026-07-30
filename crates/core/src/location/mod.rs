@@ -12,6 +12,10 @@ use std::{
 use tokio::io::{AsyncRead, AsyncWrite};
 
 pub mod local;
+pub mod memory;
+mod runtime;
+
+pub use runtime::{LocationAdapter, LocationRuntime, RuntimeError, RuntimeSession};
 
 pub type SessionFuture<'a, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
 pub type EntryReader = Pin<Box<dyn AsyncRead + Send>>;

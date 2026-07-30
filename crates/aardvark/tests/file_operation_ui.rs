@@ -1,8 +1,9 @@
 use std::fs;
 
-use aardvark::{execute_local_file_operation, load_local_snapshot};
+use aardvark::{execute_file_operation, load_local_snapshot};
 use aardvark_core::{
     application::{ApplicationState, Command, Effect, Event, OperationStatus, PanelId},
+    location::LocationRuntime,
     operation::CancellationToken,
 };
 use tokio::sync::mpsc;
@@ -12,8 +13,11 @@ async fn local_copy_runs_from_panel_selection_and_refreshes_both_panels() {
     let source_directory = tempfile::tempdir().unwrap();
     let destination_directory = tempfile::tempdir().unwrap();
     fs::write(source_directory.path().join("source.txt"), b"panel copy").unwrap();
-    let source = load_local_snapshot(source_directory.path()).await.unwrap();
-    let destination = load_local_snapshot(destination_directory.path())
+    let runtime = LocationRuntime::new();
+    let source = load_local_snapshot(&runtime, source_directory.path())
+        .await
+        .unwrap();
+    let destination = load_local_snapshot(&runtime, destination_directory.path())
         .await
         .unwrap();
     let mut application = ApplicationState::new(source, destination);
@@ -24,7 +28,13 @@ async fn local_copy_runs_from_panel_selection_and_refreshes_both_panels() {
     };
 
     let (sender, mut receiver) = mpsc::unbounded_channel();
-    execute_local_file_operation(request.clone(), CancellationToken::default(), sender).await;
+    execute_file_operation(
+        &runtime,
+        request.clone(),
+        CancellationToken::default(),
+        sender,
+    )
+    .await;
     while let Some(event) = receiver.recv().await {
         let terminal = matches!(
             event,
@@ -59,8 +69,11 @@ async fn confirmed_local_move_deletes_source_only_after_destination_completes() 
     let source_directory = tempfile::tempdir().unwrap();
     let destination_directory = tempfile::tempdir().unwrap();
     fs::write(source_directory.path().join("move.txt"), b"panel move").unwrap();
-    let source = load_local_snapshot(source_directory.path()).await.unwrap();
-    let destination = load_local_snapshot(destination_directory.path())
+    let runtime = LocationRuntime::new();
+    let source = load_local_snapshot(&runtime, source_directory.path())
+        .await
+        .unwrap();
+    let destination = load_local_snapshot(&runtime, destination_directory.path())
         .await
         .unwrap();
     let mut application = ApplicationState::new(source, destination);
@@ -76,7 +89,13 @@ async fn confirmed_local_move_deletes_source_only_after_destination_completes() 
     };
 
     let (sender, mut receiver) = mpsc::unbounded_channel();
-    execute_local_file_operation(request.clone(), CancellationToken::default(), sender).await;
+    execute_file_operation(
+        &runtime,
+        request.clone(),
+        CancellationToken::default(),
+        sender,
+    )
+    .await;
     while let Some(event) = receiver.recv().await {
         let terminal = matches!(
             event,

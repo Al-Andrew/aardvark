@@ -15,7 +15,8 @@ use aardvark_core::{
     application::{ApplicationState, Command, Effect, Event, LocationSnapshot, OperationStatus},
     location::{
         Capabilities, Entry, EntryId, EntryKind, EntryMetadata, EntryReader, ExistingEntryPolicy,
-        IdentityFactory, LocationId, LocationSession, Mutation, PendingWrite, SessionFuture,
+        IdentityFactory, LocationAdapter, LocationId, LocationRuntime, LocationSession, Mutation,
+        PendingWrite, ProviderId, RuntimeError, RuntimeSession, SessionFuture,
     },
     operation::CancellationToken,
 };
@@ -41,6 +42,7 @@ struct MemoryState {
     staged: Vec<u8>,
 }
 
+#[derive(Clone)]
 struct MemoryLocation {
     factory: IdentityFactory,
     identity: LocationId,
@@ -228,6 +230,35 @@ impl LocationSession for MemoryLocation {
     }
 }
 
+impl LocationAdapter for MemoryLocation {
+    fn provider(&self) -> &ProviderId {
+        self.factory.provider()
+    }
+
+    fn resolve(&self, location: &LocationId) -> Result<RuntimeSession, RuntimeError> {
+        if location != &self.identity {
+            return Err(RuntimeError::adapter(
+                self.provider().as_str(),
+                "resolve location",
+                FakeError("unknown location"),
+            ));
+        }
+        Ok(RuntimeSession::new(self.clone()))
+    }
+
+    fn open_entry(
+        &self,
+        _location: &LocationId,
+        _entry: &EntryId,
+    ) -> Result<RuntimeSession, RuntimeError> {
+        Err(RuntimeError::adapter(
+            self.provider().as_str(),
+            "open entry",
+            FakeError("not a directory"),
+        ))
+    }
+}
+
 struct MemoryReader {
     contents: Vec<u8>,
     offset: usize,
@@ -359,12 +390,12 @@ async fn fake_cross_provider_move_executes_through_the_provider_neutral_seam() {
     };
     let (sender, mut receiver) = mpsc::unbounded_channel();
 
+    let runtime = operation_runtime(&source, &destination);
     execute_file_operation(
-        request,
-        &source,
-        &destination,
-        &CancellationToken::default(),
-        &sender,
+        &runtime,
+        request.clone(),
+        CancellationToken::default(),
+        sender.clone(),
     )
     .await;
     while let Ok(event) = receiver.try_recv() {
@@ -398,12 +429,12 @@ async fn multi_entry_move_resumes_after_a_runtime_conflict_without_replaying_com
     destination.insert_file("bravo.txt", b"runtime conflict");
     let (sender, mut receiver) = mpsc::unbounded_channel();
 
+    let runtime = operation_runtime(&source, &destination);
     execute_file_operation(
-        initial,
-        &source,
-        &destination,
-        &CancellationToken::default(),
-        &sender,
+        &runtime,
+        initial.clone(),
+        CancellationToken::default(),
+        sender.clone(),
     )
     .await;
     while let Ok(event) = receiver.try_recv() {
@@ -419,11 +450,10 @@ async fn multi_entry_move_resumes_after_a_runtime_conflict_without_replaying_com
     assert_eq!(resumed.entries().len(), 1);
     assert_eq!(resumed.entries()[0].name(), OsStr::new("bravo.txt"));
     execute_file_operation(
-        resumed,
-        &source,
-        &destination,
-        &CancellationToken::default(),
-        &sender,
+        &runtime,
+        resumed.clone(),
+        CancellationToken::default(),
+        sender.clone(),
     )
     .await;
     while let Ok(event) = receiver.try_recv() {
@@ -453,7 +483,8 @@ async fn cancellation_cleans_staged_output_and_application_input_remains_respons
     let request = select_first(&mut application, Command::CopySelected);
     let (sender, mut receiver) = mpsc::unbounded_channel();
 
-    execute_file_operation(&request, &source, &destination, &cancellation, &sender).await;
+    let runtime = operation_runtime(&source, &destination);
+    execute_file_operation(&runtime, request, cancellation, sender.clone()).await;
     application.handle_event(Event::Command(Command::CursorDown));
     while let Ok(event) = receiver.try_recv() {
         application.handle_event(event);
@@ -484,12 +515,12 @@ async fn refresh_failures_retain_both_provider_display_names() {
     source.fail_future_listings();
     let (sender, mut receiver) = mpsc::unbounded_channel();
 
+    let runtime = operation_runtime(&source, &destination);
     execute_file_operation(
-        &request,
-        &source,
-        &destination,
-        &CancellationToken::default(),
-        &sender,
+        &runtime,
+        request,
+        CancellationToken::default(),
+        sender.clone(),
     )
     .await;
     while let Ok(event) = receiver.try_recv() {
@@ -508,4 +539,12 @@ async fn refresh_failures_retain_both_provider_display_names() {
         OsStr::new("Writable destination")
     );
     assert!(failure.summary().contains("source panel failed to refresh"));
+}
+
+fn operation_runtime(source: &MemoryLocation, destination: &MemoryLocation) -> LocationRuntime {
+    LocationRuntime::new()
+        .with_adapter(source.clone())
+        .unwrap()
+        .with_adapter(destination.clone())
+        .unwrap()
 }

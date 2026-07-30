@@ -454,6 +454,8 @@ pub enum OperationFailureKind {
     Cancelled,
     Unsupported,
     Verification,
+    UnknownProvider,
+    MismatchedProviderIdentity,
     Io,
 }
 
@@ -466,6 +468,7 @@ pub struct OperationFailure {
     source_location_name: OsString,
     destination_location_name: OsString,
     destination_entry_name: OsString,
+    error: Option<Arc<dyn Error + Send + Sync>>,
 }
 
 impl OperationFailure {
@@ -487,6 +490,30 @@ impl OperationFailure {
             source_location_name,
             destination_location_name,
             destination_entry_name,
+            error: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_source(
+        kind: OperationFailureKind,
+        summary: impl Into<String>,
+        source: EntryId,
+        destination: LocationId,
+        source_location_name: OsString,
+        destination_location_name: OsString,
+        destination_entry_name: OsString,
+        error: impl Error + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            kind,
+            summary: summary.into(),
+            source,
+            destination,
+            source_location_name,
+            destination_location_name,
+            destination_entry_name,
+            error: Some(Arc::new(error)),
         }
     }
 
@@ -516,6 +543,20 @@ impl OperationFailure {
 
     pub fn destination_entry_name(&self) -> &OsStr {
         &self.destination_entry_name
+    }
+}
+
+impl fmt::Display for OperationFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.summary)
+    }
+}
+
+impl Error for OperationFailure {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.error
+            .as_deref()
+            .map(|source| source as &(dyn Error + 'static))
     }
 }
 

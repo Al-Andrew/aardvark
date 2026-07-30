@@ -6,14 +6,14 @@ use std::{
 };
 
 use aardvark::{
-    execute_local_file_operation, execute_local_navigation, load_local_snapshot,
+    execute_file_operation, execute_navigation, load_local_snapshot,
     scripting::{ScriptEffect, ScriptHost},
     shell::{DisabledClipboard, ShellComposition},
 };
 use aardvark_core::{
     application::{ApplicationState, Effect, Event, NavigationToken, OperationToken},
-    location::LocationId,
     location::local::{LocalLocation, LocalLocationError},
+    location::{LocationId, LocationRuntime},
     operation::CancellationToken,
 };
 use aardvark_scripting::{Limits as ScriptLimits, PromptResponse, RuntimeEvent as ScriptEvent};
@@ -80,7 +80,8 @@ fn smoke_test() -> AppResult<()> {
 async fn run_interactive() -> AppResult<()> {
     let mut config = Config::load_platform(&PlatformConfigPaths)?;
     let current_directory = std::env::current_dir()?;
-    let initial = load_local_snapshot(&current_directory).await?;
+    let runtime = LocationRuntime::new();
+    let initial = load_local_snapshot(&runtime, &current_directory).await?;
     let mut application = ApplicationState::new(initial.clone(), initial);
     let mut scripts = ScriptHost::new(ScriptLimits::default());
     for path in &config.scripts {
@@ -107,6 +108,7 @@ async fn run_interactive() -> AppResult<()> {
     loop {
         shell.tick()?;
         run_script_tick(
+            &runtime,
             &mut scripts,
             &mut application,
             &completion_sender,
@@ -177,6 +179,7 @@ async fn run_interactive() -> AppResult<()> {
                         scripts.cancel_all();
                     }
                     start_effects(
+                        &runtime,
                         effects,
                         &completion_sender,
                         &mut navigation_tasks,
@@ -195,6 +198,7 @@ async fn run_interactive() -> AppResult<()> {
                     }
                     shell.queue_input(&bytes);
                     start_effects(
+                        &runtime,
                         effects,
                         &completion_sender,
                         &mut navigation_tasks,
@@ -283,6 +287,7 @@ fn drain_ready_events(
 
 #[allow(clippy::too_many_arguments)]
 fn run_script_tick(
+    runtime: &LocationRuntime,
     scripts: &mut ScriptHost,
     application: &mut ApplicationState,
     completion_sender: &mpsc::UnboundedSender<Event>,
@@ -295,6 +300,7 @@ fn run_script_tick(
     for effect in scripts.tick(application) {
         match effect {
             ScriptEffect::Application(effects) => start_effects(
+                runtime,
                 effects,
                 completion_sender,
                 navigation_tasks,
@@ -333,7 +339,9 @@ fn run_script_tick(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_effects(
+    runtime: &LocationRuntime,
     effects: Vec<Effect>,
     completion_sender: &mpsc::UnboundedSender<Event>,
     navigation_tasks: &mut HashMap<NavigationToken, JoinHandle<()>>,
@@ -352,8 +360,9 @@ fn start_effects(
             Effect::Navigate(request) => {
                 let token = request.token();
                 let sender = completion_sender.clone();
+                let runtime = runtime.clone();
                 let task = tokio::spawn(async move {
-                    let completion = execute_local_navigation(request).await;
+                    let completion = execute_navigation(&runtime, request).await;
                     let _ = sender.send(completion);
                 });
                 if let Some(previous) = navigation_tasks.insert(token, task) {
@@ -393,8 +402,9 @@ fn start_effects(
                 let cancellation = CancellationToken::default();
                 let task_cancellation = cancellation.clone();
                 let sender = completion_sender.clone();
+                let runtime = runtime.clone();
                 let task = tokio::spawn(async move {
-                    execute_local_file_operation(request, task_cancellation, sender).await;
+                    execute_file_operation(&runtime, request, task_cancellation, sender).await;
                 });
                 if let Some((previous_cancellation, previous)) =
                     operation_tasks.insert(token, (cancellation, task))

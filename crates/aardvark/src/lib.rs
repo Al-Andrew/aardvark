@@ -6,7 +6,7 @@ use aardvark_core::{
         NavigationRequest, NavigationResult, NavigationTarget, OperationFailure,
         OperationFailureKind,
     },
-    location::{LocationSession, local::LocalLocation},
+    location::{LocationRuntime, LocationSession, RuntimeError},
     operation::{
         CancellationToken, Confirmation, ConfirmationPolicy, CopyOutcome, OperationConfig,
         OperationEngine, OperationError,
@@ -18,9 +18,10 @@ pub mod scripting;
 pub mod shell;
 
 pub async fn load_local_snapshot(
+    runtime: &LocationRuntime,
     path: impl AsRef<Path>,
 ) -> Result<LocationSnapshot, NavigationFailure> {
-    let location = LocalLocation::new(path.as_ref()).map_err(|source| {
+    let location = runtime.open_local(path.as_ref()).map_err(|source| {
         NavigationFailure::with_source(
             format!("could not open local location {}", path.as_ref().display()),
             source,
@@ -29,33 +30,34 @@ pub async fn load_local_snapshot(
     snapshot(&location).await
 }
 
-pub async fn execute_local_navigation(request: NavigationRequest) -> Event {
-    let result = navigate(&request).await;
+pub async fn load_location_snapshot(
+    runtime: &LocationRuntime,
+    location: &aardvark_core::location::LocationId,
+) -> Result<LocationSnapshot, NavigationFailure> {
+    let session = runtime
+        .resolve(location)
+        .map_err(|source| NavigationFailure::with_source("could not resolve location", source))?;
+    snapshot(&session).await
+}
+
+pub async fn execute_navigation(runtime: &LocationRuntime, request: NavigationRequest) -> Event {
+    let result = navigate(runtime, &request).await;
     Event::NavigationCompleted {
         token: request.token(),
         result,
     }
 }
 
-async fn navigate(request: &NavigationRequest) -> NavigationResult {
-    let source = match LocalLocation::from_identity(request.from()) {
-        Ok(source) => source,
-        Err(error) => {
-            return NavigationResult::Failure(NavigationFailure::with_source(
-                "could not restore the current local location",
-                error,
-            ));
-        }
-    };
+async fn navigate(runtime: &LocationRuntime, request: &NavigationRequest) -> NavigationResult {
     let target = match request.target() {
-        NavigationTarget::Entry(entry) => source.open_entry(entry),
-        NavigationTarget::Location(location) => LocalLocation::from_identity(location),
+        NavigationTarget::Entry(entry) => runtime.open_entry(request.from(), entry),
+        NavigationTarget::Location(location) => runtime.resolve(location),
     };
     let target = match target {
         Ok(target) => target,
         Err(error) => {
             return NavigationResult::Failure(NavigationFailure::with_source(
-                "could not open the requested local location",
+                "could not open the requested location",
                 error,
             ));
         }
@@ -95,43 +97,47 @@ where
     })
 }
 
-pub async fn execute_local_file_operation(
+pub async fn execute_file_operation(
+    runtime: &LocationRuntime,
     request: FileOperationRequest,
     cancellation: CancellationToken,
     sender: mpsc::UnboundedSender<Event>,
 ) {
-    let source = match LocalLocation::from_identity(request.source()) {
+    let source = match runtime.resolve(request.source()) {
         Ok(location) => location,
         Err(error) => {
-            send_operation_failure(
+            send_operation_failure_with_source(
                 &sender,
                 &request,
-                OperationFailureKind::Io,
-                format!("could not restore source location: {error}"),
+                runtime_failure_kind(&error),
+                "could not resolve source location",
                 request.source_name(),
                 request.destination_name(),
+                error,
             );
             return;
         }
     };
-    let destination = match LocalLocation::from_identity(request.destination()) {
+    let destination = match runtime.resolve(request.destination()) {
         Ok(location) => location,
         Err(error) => {
-            send_operation_failure(
+            send_operation_failure_with_source(
                 &sender,
                 &request,
-                OperationFailureKind::Io,
-                format!("could not restore destination location: {error}"),
+                runtime_failure_kind(&error),
+                "could not resolve destination location",
                 request.source_name(),
                 request.destination_name(),
+                error,
             );
             return;
         }
     };
-    execute_file_operation(&request, &source, &destination, &cancellation, &sender).await;
+    execute_file_operation_with_sessions(&request, &source, &destination, &cancellation, &sender)
+        .await;
 }
 
-pub async fn execute_file_operation<S, D>(
+async fn execute_file_operation_with_sessions<S, D>(
     request: &FileOperationRequest,
     source: &S,
     destination: &D,
@@ -201,10 +207,10 @@ pub async fn execute_file_operation<S, D>(
                 let kind = operation_failure_kind(&error);
                 let _ = sender.send(Event::OperationFailed {
                     token,
-                    failure: OperationFailure::new(
+                    failure: OperationFailure::with_source(
                         kind,
                         format!(
-                            "{} '{}' from '{}' to '{}': {error}",
+                            "{} '{}' from '{}' to '{}'",
                             match request.kind() {
                                 FileOperationKind::Copy => "could not copy",
                                 FileOperationKind::Move => "could not move",
@@ -218,6 +224,7 @@ pub async fn execute_file_operation<S, D>(
                         source.display_name().to_owned(),
                         destination.display_name().to_owned(),
                         entry.name().to_owned(),
+                        error,
                     ),
                 });
                 return;
@@ -281,6 +288,18 @@ fn operation_failure_kind(error: &OperationError) -> OperationFailureKind {
     }
 }
 
+fn runtime_failure_kind(error: &RuntimeError) -> OperationFailureKind {
+    match error {
+        RuntimeError::UnknownProvider { .. } => OperationFailureKind::UnknownProvider,
+        RuntimeError::MismatchedProviderIdentity { .. } => {
+            OperationFailureKind::MismatchedProviderIdentity
+        }
+        RuntimeError::DuplicateProvider { .. }
+        | RuntimeError::MismatchedLocation { .. }
+        | RuntimeError::Adapter { .. } => OperationFailureKind::Io,
+    }
+}
+
 fn send_operation_failure(
     sender: &mpsc::UnboundedSender<Event>,
     request: &FileOperationRequest,
@@ -302,6 +321,33 @@ fn send_operation_failure(
             source_name.to_owned(),
             destination_name.to_owned(),
             entry.name().to_owned(),
+        ),
+    });
+}
+
+fn send_operation_failure_with_source(
+    sender: &mpsc::UnboundedSender<Event>,
+    request: &FileOperationRequest,
+    kind: OperationFailureKind,
+    summary: impl Into<String>,
+    source_name: &std::ffi::OsStr,
+    destination_name: &std::ffi::OsStr,
+    error: impl std::error::Error + Send + Sync + 'static,
+) {
+    let Some(entry) = request.entries().first() else {
+        return;
+    };
+    let _ = sender.send(Event::OperationFailed {
+        token: request.token(),
+        failure: OperationFailure::with_source(
+            kind,
+            summary,
+            entry.id().clone(),
+            request.destination().clone(),
+            source_name.to_owned(),
+            destination_name.to_owned(),
+            entry.name().to_owned(),
+            error,
         ),
     });
 }
