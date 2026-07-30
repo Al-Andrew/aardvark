@@ -10,6 +10,7 @@ use std::{
     },
 };
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::mpsc;
 
 pub mod local;
 pub mod memory;
@@ -22,6 +23,38 @@ pub use runtime::{
 
 pub type SessionFuture<'a, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
 pub type EntryReader = Pin<Box<dyn AsyncRead + Send>>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TransferProgress {
+    pub bytes_transferred: u64,
+    pub total_bytes: Option<u64>,
+}
+
+#[derive(Clone)]
+pub struct TransferContext {
+    cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+    progress: mpsc::UnboundedSender<TransferProgress>,
+}
+
+impl TransferContext {
+    pub fn new(
+        cancelled: impl Fn() -> bool + Send + Sync + 'static,
+        progress: mpsc::UnboundedSender<TransferProgress>,
+    ) -> Self {
+        Self {
+            cancelled: Arc::new(cancelled),
+            progress,
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        (self.cancelled)()
+    }
+
+    pub fn report(&self, progress: TransferProgress) {
+        let _ = self.progress.send(progress);
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExistingEntryPolicy {
@@ -391,10 +424,30 @@ pub trait LocationSession {
     fn list(&self) -> SessionFuture<'_, Vec<Entry>, Self::Error>;
     fn inspect<'a>(&'a self, entry: &'a EntryId) -> SessionFuture<'a, EntryMetadata, Self::Error>;
     fn open_read<'a>(&'a self, entry: &'a EntryId) -> SessionFuture<'a, EntryReader, Self::Error>;
+    fn open_read_controlled<'a>(
+        &'a self,
+        entry: &'a EntryId,
+        _context: TransferContext,
+    ) -> SessionFuture<'a, EntryReader, Self::Error> {
+        self.open_read(entry)
+    }
     fn begin_write<'a>(
         &'a self,
         name: &'a OsStr,
     ) -> SessionFuture<'a, Box<dyn PendingWrite<Error = Self::Error>>, Self::Error>;
+    fn begin_write_controlled<'a>(
+        &'a self,
+        name: &'a OsStr,
+        _context: TransferContext,
+    ) -> SessionFuture<'a, Box<dyn PendingWrite<Error = Self::Error>>, Self::Error> {
+        self.begin_write(name)
+    }
+    fn reports_read_progress(&self) -> bool {
+        false
+    }
+    fn reports_write_progress(&self) -> bool {
+        false
+    }
     fn create_directory<'a>(&'a self, name: &'a OsStr) -> SessionFuture<'a, Entry, Self::Error>;
     fn rename<'a>(
         &'a self,

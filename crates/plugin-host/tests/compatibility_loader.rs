@@ -15,6 +15,7 @@ fn frozen_v0_cdylib_loads_with_appended_host_fields_and_wide_range() {
     let operation = loaded
         .start(OperationKind::ARCHIVE_BROWSE, 0, &[0, 0, 0, 0])
         .unwrap();
+    assert_eq!(operation.completion().unwrap().status.0, 0);
     let completion = operation.wait();
     assert_eq!(completion.status.0, 0);
     assert!(completion.payload.is_empty());

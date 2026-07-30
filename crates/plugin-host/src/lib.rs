@@ -467,6 +467,15 @@ impl Operation {
             .clone()
     }
 
+    pub fn completion(&self) -> Option<Completion> {
+        self.state
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .completion
+            .clone()
+    }
+
     pub fn wait(self) -> Completion {
         let mut inner = self
             .state

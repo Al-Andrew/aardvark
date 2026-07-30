@@ -9,7 +9,8 @@ use std::{
 
 use super::{
     Capabilities, Entry, EntryId, EntryMetadata, EntryReader, ExistingEntryPolicy, LocationId,
-    LocationSession, PendingWrite, ProviderId, PublishOutcome, SessionFuture, local::LocalLocation,
+    LocationSession, PendingWrite, ProviderId, PublishOutcome, SessionFuture, TransferContext,
+    local::LocalLocation,
 };
 
 pub trait LocationAdapter: Send + Sync + 'static {
@@ -353,11 +354,35 @@ impl LocationSession for RuntimeSession {
         self.inner.open_read(entry)
     }
 
+    fn open_read_controlled<'a>(
+        &'a self,
+        entry: &'a EntryId,
+        context: TransferContext,
+    ) -> SessionFuture<'a, EntryReader, Self::Error> {
+        self.inner.open_read_controlled(entry, context)
+    }
+
     fn begin_write<'a>(
         &'a self,
         name: &'a OsStr,
     ) -> SessionFuture<'a, Box<dyn PendingWrite<Error = Self::Error>>, Self::Error> {
         self.inner.begin_write(name)
+    }
+
+    fn begin_write_controlled<'a>(
+        &'a self,
+        name: &'a OsStr,
+        context: TransferContext,
+    ) -> SessionFuture<'a, Box<dyn PendingWrite<Error = Self::Error>>, Self::Error> {
+        self.inner.begin_write_controlled(name, context)
+    }
+
+    fn reports_read_progress(&self) -> bool {
+        self.inner.reports_read_progress()
+    }
+
+    fn reports_write_progress(&self) -> bool {
+        self.inner.reports_write_progress()
     }
 
     fn create_directory<'a>(&'a self, name: &'a OsStr) -> SessionFuture<'a, Entry, Self::Error> {
@@ -426,11 +451,35 @@ impl LocationSession for BrowsableSession {
         self.session.open_read(entry)
     }
 
+    fn open_read_controlled<'a>(
+        &'a self,
+        entry: &'a EntryId,
+        context: TransferContext,
+    ) -> SessionFuture<'a, EntryReader, Self::Error> {
+        self.session.open_read_controlled(entry, context)
+    }
+
     fn begin_write<'a>(
         &'a self,
         name: &'a OsStr,
     ) -> SessionFuture<'a, Box<dyn PendingWrite<Error = Self::Error>>, Self::Error> {
         self.session.begin_write(name)
+    }
+
+    fn begin_write_controlled<'a>(
+        &'a self,
+        name: &'a OsStr,
+        context: TransferContext,
+    ) -> SessionFuture<'a, Box<dyn PendingWrite<Error = Self::Error>>, Self::Error> {
+        self.session.begin_write_controlled(name, context)
+    }
+
+    fn reports_read_progress(&self) -> bool {
+        self.session.reports_read_progress()
+    }
+
+    fn reports_write_progress(&self) -> bool {
+        self.session.reports_write_progress()
     }
 
     fn create_directory<'a>(&'a self, name: &'a OsStr) -> SessionFuture<'a, Entry, Self::Error> {
@@ -501,6 +550,20 @@ where
         })
     }
 
+    fn open_read_controlled<'a>(
+        &'a self,
+        entry: &'a EntryId,
+        context: TransferContext,
+    ) -> SessionFuture<'a, EntryReader, Self::Error> {
+        let provider = self.0.identity().provider().as_str().to_owned();
+        Box::pin(async move {
+            self.0
+                .open_read_controlled(entry, context)
+                .await
+                .map_err(|source| RuntimeError::adapter(provider, "open entry for reading", source))
+        })
+    }
+
     fn begin_write<'a>(
         &'a self,
         name: &'a OsStr,
@@ -513,6 +576,33 @@ where
             Ok(Box::new(ErasedPendingWrite { pending, provider })
                 as Box<dyn PendingWrite<Error = RuntimeError>>)
         })
+    }
+
+    fn begin_write_controlled<'a>(
+        &'a self,
+        name: &'a OsStr,
+        context: TransferContext,
+    ) -> SessionFuture<'a, Box<dyn PendingWrite<Error = Self::Error>>, Self::Error> {
+        let provider = self.0.identity().provider().as_str().to_owned();
+        Box::pin(async move {
+            let pending = self
+                .0
+                .begin_write_controlled(name, context)
+                .await
+                .map_err(|source| {
+                    RuntimeError::adapter(provider.clone(), "begin writing", source)
+                })?;
+            Ok(Box::new(ErasedPendingWrite { pending, provider })
+                as Box<dyn PendingWrite<Error = RuntimeError>>)
+        })
+    }
+
+    fn reports_read_progress(&self) -> bool {
+        self.0.reports_read_progress()
+    }
+
+    fn reports_write_progress(&self) -> bool {
+        self.0.reports_write_progress()
     }
 
     fn create_directory<'a>(&'a self, name: &'a OsStr) -> SessionFuture<'a, Entry, Self::Error> {

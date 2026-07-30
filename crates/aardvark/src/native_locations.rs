@@ -22,11 +22,16 @@ use aardvark_plugin_sdk::{
     PluginError, client,
     typed::{
         ArchiveEntry as NativeEntry, ArchiveEntryKind, ArchiveRequest, ArchiveResult,
-        OperationResult, Request,
+        LocationConnection, OperationResult, Request,
     },
 };
 
+mod ftp;
+
+pub use ftp::NativeFtpLocation;
+
 const ARCHIVE_INTERFACE: &str = "archive.v0";
+const FTP_PLUGIN_ID: &str = "org.aardvark.ftp";
 const PLUGIN_DIRECTORY_ENV: &str = "AARDVARK_PLUGIN_DIR";
 
 pub fn production_location_runtime() -> Result<LocationRuntime, NativeLocationError> {
@@ -49,18 +54,60 @@ pub fn production_location_runtime() -> Result<LocationRuntime, NativeLocationEr
 }
 
 pub fn load_native_location_runtime(root: &Path) -> Result<LocationRuntime, NativeLocationError> {
+    load_native_location_runtime_inner(root, None).map(|(runtime, _)| runtime)
+}
+
+/// Loads the production native adapters and connects one FTP location.
+///
+/// The returned identity is opaque and can be handed directly to panels,
+/// scripts, and [`aardvark_core::operation::FileOperation`].
+pub fn load_native_ftp_location_runtime(
+    root: &Path,
+    connection: LocationConnection,
+) -> Result<(LocationRuntime, NativeFtpLocation), NativeLocationError> {
+    let (runtime, ftp) = load_native_location_runtime_inner(root, Some(connection))?;
+    Ok((
+        runtime,
+        ftp.ok_or(NativeLocationError::MissingPlugin(FTP_PLUGIN_ID))?,
+    ))
+}
+
+fn load_native_location_runtime_inner(
+    root: &Path,
+    ftp_connection: Option<LocationConnection>,
+) -> Result<(LocationRuntime, Option<NativeFtpLocation>), NativeLocationError> {
     let mut runtime = LocationRuntime::new();
+    let mut ftp_location = None;
     for discovered in discover(root).map_err(NativeLocationError::Host)? {
-        if !discovered
+        let is_archive = discovered
             .manifest
             .interfaces
             .iter()
-            .any(|interface| interface == ARCHIVE_INTERFACE)
-        {
+            .any(|interface| interface == ARCHIVE_INTERFACE);
+        let is_ftp = ftp_connection.is_some()
+            && discovered.manifest.id == FTP_PLUGIN_ID
+            && discovered
+                .manifest
+                .interfaces
+                .iter()
+                .any(|interface| interface == "location.v0");
+        if !is_archive && !is_ftp {
             continue;
         }
         let plugin = LoadedPlugin::load(&discovered).map_err(NativeLocationError::Host)?;
-        if plugin.capabilities() & capability::ARCHIVE_BROWSE == 0 {
+        if is_ftp {
+            let connection = ftp_connection
+                .as_ref()
+                .expect("FTP discovery is qualified by a connection")
+                .clone();
+            let (adapter, location) = ftp::NativeFtpAdapter::new(plugin, connection)?;
+            runtime
+                .register(adapter)
+                .map_err(NativeLocationError::Runtime)?;
+            ftp_location = Some(location);
+            continue;
+        }
+        if is_archive && plugin.capabilities() & capability::ARCHIVE_BROWSE == 0 {
             return Err(NativeLocationError::MissingCapability {
                 plugin: plugin.id().to_owned(),
                 capability: "archive.browse",
@@ -70,7 +117,7 @@ pub fn load_native_location_runtime(root: &Path) -> Result<LocationRuntime, Nati
             .register(NativeArchiveAdapter::new(plugin)?)
             .map_err(NativeLocationError::Runtime)?;
     }
-    Ok(runtime)
+    Ok((runtime, ftp_location))
 }
 
 #[derive(Debug)]
@@ -82,6 +129,7 @@ pub enum NativeLocationError {
         plugin: String,
         capability: &'static str,
     },
+    MissingPlugin(&'static str),
 }
 
 impl fmt::Display for NativeLocationError {
@@ -93,6 +141,9 @@ impl fmt::Display for NativeLocationError {
             Self::MissingCapability { plugin, capability } => {
                 write!(formatter, "native plugin {plugin:?} lacks {capability}")
             }
+            Self::MissingPlugin(plugin) => {
+                write!(formatter, "native plugin {plugin:?} was not discovered")
+            }
         }
     }
 }
@@ -103,7 +154,7 @@ impl Error for NativeLocationError {
             Self::Host(source) => Some(source),
             Self::Runtime(source) => Some(source),
             Self::Identity(source) => Some(source),
-            Self::MissingCapability { .. } => None,
+            Self::MissingCapability { .. } | Self::MissingPlugin(_) => None,
         }
     }
 }

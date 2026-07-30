@@ -14,7 +14,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::location::{
     Entry, EntryId, EntryKind, ExistingEntryPolicy, LocationId, LocationRuntime, LocationSession,
-    Mutation, PendingWrite, PublishOutcome, RuntimeError, RuntimeSession,
+    Mutation, PendingWrite, PublishOutcome, RuntimeError, RuntimeSession, TransferContext,
+    TransferProgress,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1913,12 +1914,26 @@ impl OperationEngine {
         }
 
         self.require_not_cancelled(cancellation)?;
-        let mut reader = source
-            .open_read(entry)
-            .await
-            .map_err(|source| OperationError::location("open source", source))?;
+        let source_reports_progress = source.reports_read_progress();
+        let destination_reports_progress = destination.reports_write_progress();
+        let (source_context, source_progress) = transfer_context(cancellation);
+        let mut reader = observe_transfer(
+            source.open_read_controlled(entry, source_context),
+            source_progress,
+            &mut progress,
+            metadata.len(),
+        )
+        .await
+        .map_err(|source| {
+            if cancellation.is_cancelled() {
+                OperationError::Cancelled
+            } else {
+                OperationError::location("open source", source)
+            }
+        })?;
+        let (destination_context, destination_progress) = transfer_context(cancellation);
         let mut pending = destination
-            .begin_write(name)
+            .begin_write_controlled(name, destination_context)
             .await
             .map_err(|source| OperationError::location("create temporary output", source))?;
         let transfer = async {
@@ -1941,10 +1956,12 @@ impl OperationEngine {
                     .await
                     .map_err(|source| OperationError::io("write temporary output", source))?;
                 transferred += read as u64;
-                progress(Progress {
-                    bytes_transferred: transferred,
-                    total_bytes: metadata.len(),
-                });
+                if !source_reports_progress && !destination_reports_progress {
+                    progress(Progress {
+                        bytes_transferred: transferred,
+                        total_bytes: metadata.len(),
+                    });
+                }
             }
             if transferred != metadata.len() {
                 return Err(OperationError::VerificationFailed {
@@ -1979,10 +1996,20 @@ impl OperationEngine {
                 ExistingEntryPolicy::Fail
             }
         };
-        let publish = pending
-            .commit(publish_policy)
-            .await
-            .map_err(|source| OperationError::location("publish output", source))?;
+        let publish = observe_transfer(
+            pending.commit(publish_policy),
+            destination_progress,
+            &mut progress,
+            metadata.len(),
+        )
+        .await
+        .map_err(|source| {
+            if cancellation.is_cancelled() {
+                OperationError::Cancelled
+            } else {
+                OperationError::location("publish output", source)
+            }
+        })?;
         let output = match publish {
             PublishOutcome::Published(output) => output,
             PublishOutcome::Conflict { existing, pending } => {
@@ -2061,6 +2088,53 @@ fn existing_entry_policy(conflict: ConflictPolicy) -> ExistingEntryPolicy {
     match conflict {
         ConflictPolicy::Replace => ExistingEntryPolicy::Replace,
         ConflictPolicy::Fail | ConflictPolicy::Skip => ExistingEntryPolicy::Fail,
+    }
+}
+
+fn transfer_context(
+    cancellation: &CancellationToken,
+) -> (
+    TransferContext,
+    tokio::sync::mpsc::UnboundedReceiver<TransferProgress>,
+) {
+    let cancellation = cancellation.clone();
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    (
+        TransferContext::new(move || cancellation.is_cancelled(), sender),
+        receiver,
+    )
+}
+
+async fn observe_transfer<T, E, Fut, F>(
+    future: Fut,
+    mut updates: tokio::sync::mpsc::UnboundedReceiver<TransferProgress>,
+    progress: &mut F,
+    fallback_total: u64,
+) -> Result<T, E>
+where
+    Fut: Future<Output = Result<T, E>>,
+    F: FnMut(Progress),
+{
+    tokio::pin!(future);
+    loop {
+        tokio::select! {
+            biased;
+            Some(update) = updates.recv() => {
+                progress(Progress {
+                    bytes_transferred: update.bytes_transferred,
+                    total_bytes: update.total_bytes.unwrap_or(fallback_total),
+                });
+            }
+            result = &mut future => {
+                while let Ok(update) = updates.try_recv() {
+                    progress(Progress {
+                        bytes_transferred: update.bytes_transferred,
+                        total_bytes: update.total_bytes.unwrap_or(fallback_total),
+                    });
+                }
+                return result;
+            }
+        }
     }
 }
 

@@ -14,9 +14,11 @@ dependencies = [
  "aardvark-terminal",
  "aardvark-tui",
  "crossterm",
+ "libunftp",
  "ratatui",
  "tempfile",
  "tokio",
+ "unftp-sbe-fs",
  "zip",
 ]
 
