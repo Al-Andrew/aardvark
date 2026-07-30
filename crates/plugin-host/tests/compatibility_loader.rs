@@ -1,5 +1,6 @@
 use std::{fs, path::PathBuf, process::Command};
 
+use aardvark_plugin_api::OperationKind;
 use aardvark_plugin_host::{
     AbiCompatibility, DiscoveredPlugin, HostError, LoadedPlugin, Manifest, platform_library_name,
 };
@@ -11,6 +12,12 @@ fn frozen_v0_cdylib_loads_with_appended_host_fields_and_wide_range() {
 
     let loaded = LoadedPlugin::load(&plugin).unwrap();
     assert_eq!(loaded.id(), "fixture.frozen-v0");
+    let operation = loaded
+        .start(OperationKind::ARCHIVE_BROWSE, 0, &[0, 0, 0, 0])
+        .unwrap();
+    let completion = operation.wait();
+    assert_eq!(completion.status.0, 0);
+    assert!(completion.payload.is_empty());
 }
 
 #[test]

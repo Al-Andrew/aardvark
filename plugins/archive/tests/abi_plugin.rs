@@ -7,6 +7,7 @@ use aardvark_plugin_api::{
 };
 use aardvark_plugin_sdk::{
     CancellationToken, Reporter, TypedArchivePlugin,
+    contract_test::{decode_result, encode_request},
     typed::{
         ArchiveEntryKind, ArchiveRequest, ArchiveResult, OperationResult, Request as TypedRequest,
     },
@@ -34,7 +35,7 @@ unsafe extern "C" fn complete(
 
 #[allow(unsafe_code)]
 fn run_through_abi(request: &TypedRequest) -> (Status, Vec<u8>, Vec<u8>) {
-    let raw = request.to_raw().unwrap();
+    let raw = encode_request(request).unwrap();
     let request = OperationRequest {
         header: ApiHeader::for_type::<OperationRequest>(),
         kind: raw.kind,
@@ -175,7 +176,7 @@ fn create_browse_and_extract_cross_the_stable_abi_adapter() {
     assert_eq!(status, Status::OK);
     assert!(error.is_empty());
     assert_eq!(
-        OperationResult::from_raw(&create, payload).unwrap(),
+        decode_result(&create, payload).unwrap(),
         OperationResult::Archive(ArchiveResult::Completed)
     );
 
@@ -186,7 +187,7 @@ fn create_browse_and_extract_cross_the_stable_abi_adapter() {
     assert_eq!(status, Status::OK);
     assert!(error.is_empty());
     let OperationResult::Archive(ArchiveResult::Browse { entries }) =
-        OperationResult::from_raw(&browse, payload).unwrap()
+        decode_result(&browse, payload).unwrap()
     else {
         panic!("browse must return archive entries");
     };
@@ -204,7 +205,7 @@ fn create_browse_and_extract_cross_the_stable_abi_adapter() {
     assert_eq!(status, Status::OK);
     assert!(error.is_empty());
     assert_eq!(
-        OperationResult::from_raw(&extract, payload).unwrap(),
+        decode_result(&extract, payload).unwrap(),
         OperationResult::Archive(ArchiveResult::Completed)
     );
     assert_eq!(

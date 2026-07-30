@@ -2,7 +2,8 @@ use std::mem::{align_of, size_of};
 
 use aardvark_plugin_api::{
     ABI_VERSION, ApiHeader, ByteSpan, ENTRY_POINT_SYMBOL, HostApi, OperationCallbacks,
-    OperationKind, OperationRequest, PluginApi, Progress, ProgressUnit, Status,
+    OperationKind, OperationRequest, PluginApi, Progress, ProgressUnit, Status, capability,
+    operation,
 };
 
 #[test]
@@ -77,4 +78,34 @@ fn sized_prefix_accepts_an_old_table_and_rejects_future_abi() {
         abi_version: ABI_VERSION + 1,
     };
     assert!(!future.supports(size_of::<ApiHeader>() as u32));
+}
+
+#[test]
+fn checked_in_c_header_is_the_generated_contract_artifact() {
+    assert_eq!(
+        include_str!("../../../sdk/include/aardvark_plugin_v0.h"),
+        include_str!(concat!(env!("OUT_DIR"), "/aardvark_plugin_v0.h"))
+    );
+}
+
+#[test]
+fn generated_operation_and_capability_metadata_is_complete() {
+    assert_eq!(operation::METADATA.len(), 9);
+    assert_eq!(
+        operation::METADATA
+            .iter()
+            .map(|metadata| metadata.kind.0)
+            .collect::<Vec<_>>(),
+        (1..=9).collect::<Vec<_>>()
+    );
+    assert!(
+        operation::METADATA
+            .iter()
+            .all(|metadata| metadata.payload_version == 0)
+    );
+    assert_eq!(capability::METADATA.len(), 8);
+    for (name, bit) in capability::METADATA {
+        assert_eq!(capability::from_manifest_name(name), Some(*bit));
+        assert!(bit.is_power_of_two());
+    }
 }

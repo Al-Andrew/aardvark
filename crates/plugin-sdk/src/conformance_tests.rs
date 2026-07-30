@@ -8,26 +8,26 @@ use std::{
     time::Duration,
 };
 
-use aardvark_plugin_api::{
-    ApiHeader, ByteSpan, OperationCallbacks, OperationHandle, OperationKind, OperationRequest,
-    Progress, ProgressUnit, Status,
-};
-use aardvark_plugin_sdk::{
-    AbiAdapter, CancellationToken, Plugin, PluginError, Reporter, Request, TypedArchivePlugin,
-    TypedLocationPlugin,
+use super::{
+    AbiAdapter, CancellationToken, PluginError, RawPlugin, RawRequest, Reporter,
+    TypedArchivePlugin, TypedLocationPlugin,
     typed::{
         ArchiveEntry, ArchiveEntryKind, ArchiveRequest, ArchiveResult, DataMode,
         LocationConnection, LocationRequest, LocationResult, OperationResult,
         Request as TypedRequest, Security,
     },
 };
+use aardvark_plugin_api::{
+    ApiHeader, ByteSpan, OperationCallbacks, OperationHandle, OperationKind, OperationRequest,
+    Progress, ProgressUnit, Status,
+};
 
 struct ConformingPlugin;
 
-impl Plugin for ConformingPlugin {
+impl RawPlugin for ConformingPlugin {
     fn run(
         &self,
-        request: Request,
+        request: RawRequest,
         cancellation: CancellationToken,
         reporter: Reporter,
     ) -> Result<Vec<u8>, PluginError> {
@@ -109,7 +109,7 @@ impl Harness {
         Self::with_plugin(ConformingPlugin)
     }
 
-    fn with_plugin(plugin: impl Plugin) -> Self {
+    fn with_plugin(plugin: impl RawPlugin) -> Self {
         Self::with_api(AbiAdapter::export("test.conformance", 0, plugin))
     }
 
@@ -430,10 +430,10 @@ struct RetainingPlugin {
     reporter: Arc<Mutex<Option<Reporter>>>,
 }
 
-impl Plugin for RetainingPlugin {
+impl RawPlugin for RetainingPlugin {
     fn run(
         &self,
-        _request: Request,
+        _request: RawRequest,
         cancellation: CancellationToken,
         reporter: Reporter,
     ) -> Result<Vec<u8>, PluginError> {

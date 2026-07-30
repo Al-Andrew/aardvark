@@ -1,12 +1,12 @@
 use std::path::PathBuf;
 
-use aardvark_plugin_api::{OperationKind, Status};
-use aardvark_plugin_sdk::Request as RawRequest;
-use aardvark_plugin_sdk::typed::{
+use super::typed::{
     ArchiveEntry, ArchiveEntryKind, ArchiveRequest, ArchiveResult, Credential, DataMode,
     DeleteKind, LocationConnection, LocationRequest, LocationResult, MAX_PAYLOAD_BYTES,
     OperationResult, Request, Security,
 };
+use super::{RawRequest, wire};
+use aardvark_plugin_api::{FieldKind, OperationKind, Status, operation};
 
 #[test]
 fn archive_browse_request_round_trips_through_the_public_typed_seam() {
@@ -260,6 +260,92 @@ fn unsupported_operation_takes_precedence_over_payload_validation() {
 }
 
 #[test]
+fn malformed_payload_is_rejected_for_every_frozen_v0_operation() {
+    for metadata in operation::METADATA {
+        let error = Request::from_raw(RawRequest {
+            kind: metadata.kind,
+            payload_version: metadata.payload_version,
+            payload: vec![0, 0, 0, 0],
+        })
+        .unwrap_err();
+
+        assert_eq!(error.status(), Status::INVALID_ARGUMENT, "{metadata:?}");
+        assert!(
+            error.to_string().contains("payload requires"),
+            "{metadata:?}: {error}"
+        );
+    }
+}
+
+#[test]
+fn schema_field_kinds_drive_validation_for_every_frozen_v0_operation() {
+    for metadata in operation::METADATA {
+        for (invalid_index, invalid_schema) in metadata.fields.iter().enumerate() {
+            let Some(invalid) = invalid_field(invalid_schema.kind) else {
+                continue;
+            };
+            let mut fields = metadata
+                .fields
+                .iter()
+                .map(|schema| valid_field(schema.kind))
+                .collect::<Vec<_>>();
+            fields[invalid_index] = invalid;
+            let refs = fields.iter().map(Vec::as_slice).collect::<Vec<_>>();
+            let error = Request::from_raw(RawRequest {
+                kind: metadata.kind,
+                payload_version: metadata.payload_version,
+                payload: wire::encode(&refs).unwrap(),
+            })
+            .unwrap_err();
+
+            assert_eq!(
+                error.status(),
+                Status::INVALID_ARGUMENT,
+                "{metadata:?} field {invalid_index}: {error}"
+            );
+        }
+    }
+}
+
+fn valid_field(kind: FieldKind) -> Vec<u8> {
+    match kind {
+        FieldKind::Utf8 | FieldKind::CommandText => b"x".to_vec(),
+        FieldKind::U16 => b"21".to_vec(),
+        FieldKind::Security => b"ftp".to_vec(),
+        FieldKind::DataMode => b"passive".to_vec(),
+        FieldKind::Credential => b"u".to_vec(),
+        FieldKind::Bytes => Vec::new(),
+        FieldKind::RemotePath => b"/".to_vec(),
+        FieldKind::NativePath => valid_native_field(),
+        FieldKind::DeleteKind => b"file".to_vec(),
+    }
+}
+
+fn invalid_field(kind: FieldKind) -> Option<Vec<u8>> {
+    match kind {
+        FieldKind::Utf8 => Some(vec![0xff]),
+        FieldKind::CommandText | FieldKind::Credential | FieldKind::RemotePath => {
+            Some(b"\n".to_vec())
+        }
+        FieldKind::U16 | FieldKind::Security | FieldKind::DataMode | FieldKind::DeleteKind => {
+            Some(b"invalid".to_vec())
+        }
+        FieldKind::Bytes => None,
+        FieldKind::NativePath => Some(vec![0, 0]),
+    }
+}
+
+#[cfg(unix)]
+fn valid_native_field() -> Vec<u8> {
+    vec![b'n', 0xff]
+}
+
+#[cfg(windows)]
+fn valid_native_field() -> Vec<u8> {
+    vec![b'n', 0, 0, 0xd8]
+}
+
+#[test]
 fn oversized_typed_request_is_rejected_before_encoding() {
     let request = Request::Location(LocationRequest::Browse {
         connection: LocationConnection {
@@ -349,20 +435,8 @@ fn malformed_location_payload_does_not_report_credentials() {
     assert!(!diagnostic.contains("sensitive-password"));
 }
 
-#[cfg(unix)]
 #[test]
 fn every_typed_request_preserves_its_frozen_v0_fixture() {
-    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
-
-    const CONNECTION_FIELDS: &[u8] = &[
-        1, 0, 0, 0, b'x', // host
-        2, 0, 0, 0, b'2', b'1', // decimal port
-        3, 0, 0, 0, b'f', b't', b'p', // scheme
-        7, 0, 0, 0, b'p', b'a', b's', b's', b'i', b'v', b'e', // data mode
-        1, 0, 0, 0, b'u', // username
-        1, 0, 0, 0, b'p', // password
-        0, 0, 0, 0, // trust root
-    ];
     let connection = LocationConnection {
         host: "x".into(),
         port: 21,
@@ -372,17 +446,26 @@ fn every_typed_request_preserves_its_frozen_v0_fixture() {
         password: "p".into(),
         additional_trust_root: Vec::new(),
     };
-    let native_local = PathBuf::from(OsString::from_vec(vec![b'l', 0xff]));
-    let native_archive = PathBuf::from(OsString::from_vec(vec![b'a', 0xff]));
-    let native_destination = PathBuf::from(OsString::from_vec(vec![b'd', 0xfe]));
-    let native_source = PathBuf::from(OsString::from_vec(vec![b's', 0xfd]));
+    let connection_fields = vec![
+        b"x".to_vec(),
+        b"21".to_vec(),
+        b"ftp".to_vec(),
+        b"passive".to_vec(),
+        b"u".to_vec(),
+        b"p".to_vec(),
+        Vec::new(),
+    ];
+    let (native_local, local_bytes) = frozen_native_path(b'l', 0xff, 0xd800);
+    let (native_archive, archive_bytes) = frozen_native_path(b'a', 0xff, 0xd801);
+    let (native_destination, destination_bytes) = frozen_native_path(b'd', 0xfe, 0xd802);
+    let (native_source, source_bytes) = frozen_native_path(b's', 0xfd, 0xd803);
     let fixtures = vec![
         (
             Request::Location(LocationRequest::Connect {
                 connection: connection.clone(),
             }),
             4,
-            [[7, 0, 0, 0].as_slice(), CONNECTION_FIELDS].concat(),
+            frozen_payload(&connection_fields),
         ),
         (
             Request::Location(LocationRequest::Browse {
@@ -390,12 +473,7 @@ fn every_typed_request_preserves_its_frozen_v0_fixture() {
                 path: "/b".into(),
             }),
             5,
-            [
-                [8, 0, 0, 0].as_slice(),
-                CONNECTION_FIELDS,
-                &[2, 0, 0, 0, b'/', b'b'],
-            ]
-            .concat(),
+            frozen_payload(&with_fields(&connection_fields, &[b"/b".to_vec()])),
         ),
         (
             Request::Location(LocationRequest::Download {
@@ -404,13 +482,10 @@ fn every_typed_request_preserves_its_frozen_v0_fixture() {
                 local: native_local.clone(),
             }),
             6,
-            [
-                [9, 0, 0, 0].as_slice(),
-                CONNECTION_FIELDS,
-                &[2, 0, 0, 0, b'/', b'r'],
-                &[2, 0, 0, 0, b'l', 0xff],
-            ]
-            .concat(),
+            frozen_payload(&with_fields(
+                &connection_fields,
+                &[b"/r".to_vec(), local_bytes.clone()],
+            )),
         ),
         (
             Request::Location(LocationRequest::Upload {
@@ -419,13 +494,10 @@ fn every_typed_request_preserves_its_frozen_v0_fixture() {
                 remote: "/r".into(),
             }),
             7,
-            [
-                [9, 0, 0, 0].as_slice(),
-                CONNECTION_FIELDS,
-                &[2, 0, 0, 0, b'l', 0xff],
-                &[2, 0, 0, 0, b'/', b'r'],
-            ]
-            .concat(),
+            frozen_payload(&with_fields(
+                &connection_fields,
+                &[local_bytes, b"/r".to_vec()],
+            )),
         ),
         (
             Request::Location(LocationRequest::Rename {
@@ -434,13 +506,10 @@ fn every_typed_request_preserves_its_frozen_v0_fixture() {
                 to: "/b".into(),
             }),
             8,
-            [
-                [9, 0, 0, 0].as_slice(),
-                CONNECTION_FIELDS,
-                &[2, 0, 0, 0, b'/', b'a'],
-                &[2, 0, 0, 0, b'/', b'b'],
-            ]
-            .concat(),
+            frozen_payload(&with_fields(
+                &connection_fields,
+                &[b"/a".to_vec(), b"/b".to_vec()],
+            )),
         ),
         (
             Request::Location(LocationRequest::Delete {
@@ -449,22 +518,17 @@ fn every_typed_request_preserves_its_frozen_v0_fixture() {
                 kind: DeleteKind::Directory,
             }),
             9,
-            [
-                [9, 0, 0, 0].as_slice(),
-                CONNECTION_FIELDS,
-                &[2, 0, 0, 0, b'/', b'a'],
-                &[
-                    9, 0, 0, 0, b'd', b'i', b'r', b'e', b'c', b't', b'o', b'r', b'y',
-                ],
-            ]
-            .concat(),
+            frozen_payload(&with_fields(
+                &connection_fields,
+                &[b"/a".to_vec(), b"directory".to_vec()],
+            )),
         ),
         (
             Request::Archive(ArchiveRequest::Browse {
                 archive: native_archive.clone(),
             }),
             1,
-            vec![1, 0, 0, 0, 2, 0, 0, 0, b'a', 0xff],
+            frozen_payload(std::slice::from_ref(&archive_bytes)),
         ),
         (
             Request::Archive(ArchiveRequest::Extract {
@@ -472,7 +536,7 @@ fn every_typed_request_preserves_its_frozen_v0_fixture() {
                 destination: native_destination,
             }),
             2,
-            vec![2, 0, 0, 0, 2, 0, 0, 0, b'a', 0xff, 2, 0, 0, 0, b'd', 0xfe],
+            frozen_payload(&[archive_bytes.clone(), destination_bytes]),
         ),
         (
             Request::Archive(ArchiveRequest::Create {
@@ -480,10 +544,22 @@ fn every_typed_request_preserves_its_frozen_v0_fixture() {
                 archive: native_archive,
             }),
             3,
-            vec![2, 0, 0, 0, 2, 0, 0, 0, b's', 0xfd, 2, 0, 0, 0, b'a', 0xff],
+            frozen_payload(&[source_bytes, archive_bytes]),
         ),
     ];
 
+    let mut fixture_kinds = fixtures
+        .iter()
+        .map(|(_, kind, _)| *kind)
+        .collect::<Vec<_>>();
+    fixture_kinds.sort_unstable();
+    assert_eq!(
+        fixture_kinds,
+        operation::METADATA
+            .iter()
+            .map(|metadata| metadata.kind.0)
+            .collect::<Vec<_>>()
+    );
     for (request, kind, payload) in fixtures {
         let raw = request.to_raw().unwrap();
         assert_eq!(raw.kind.0, kind);
@@ -499,6 +575,47 @@ fn every_typed_request_preserves_its_frozen_v0_fixture() {
             request
         );
     }
+}
+
+fn with_fields(prefix: &[Vec<u8>], suffix: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    prefix.iter().chain(suffix).cloned().collect()
+}
+
+fn frozen_payload(fields: &[Vec<u8>]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+    for field in fields {
+        payload.extend_from_slice(&(field.len() as u32).to_le_bytes());
+        payload.extend_from_slice(field);
+    }
+    payload
+}
+
+#[cfg(unix)]
+fn frozen_native_path(
+    ascii: u8,
+    unix_non_unicode: u8,
+    _windows_non_unicode: u16,
+) -> (PathBuf, Vec<u8>) {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+    let bytes = vec![ascii, unix_non_unicode];
+    (PathBuf::from(OsString::from_vec(bytes.clone())), bytes)
+}
+
+#[cfg(windows)]
+fn frozen_native_path(
+    ascii: u8,
+    _unix_non_unicode: u8,
+    windows_non_unicode: u16,
+) -> (PathBuf, Vec<u8>) {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+
+    let wide = [u16::from(ascii), windows_non_unicode];
+    (
+        PathBuf::from(OsString::from_wide(&wide)),
+        wide.into_iter().flat_map(u16::to_le_bytes).collect(),
+    )
 }
 
 #[cfg(unix)]

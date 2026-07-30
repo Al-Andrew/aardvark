@@ -14,12 +14,16 @@ Linux. The host ABI revision must fall inside the manifest's inclusive
 `abi.min..=abi.max` range. The runtime table may not claim capabilities absent
 from the manifest.
 
-ABI v0 exports `aardvark_plugin_entry_v0`. The canonical declarations are in
-`sdk/include/aardvark_plugin_v0.h`. All structures begin with a byte size and
-ABI revision. Tables are append-only: consumers read only fields covered by the
-advertised size. Byte spans are borrowed for one call or callback, opaque
-operation handles are plugin-owned, and no allocator ownership, Rust value,
-future, exception, or panic crosses the ABI.
+ABI v0 exports `aardvark_plugin_entry_v0`. The stable C declarations are in
+`sdk/include/aardvark_plugin_v0.h`. That header and the Rust ABI metadata are
+generated from the frozen `crates/plugin-api/abi-v0.schema`; a parity test
+rejects hand-edited or stale artifacts. The same schema declares table fields
+and slots in order; generated assertions verify every Rust field offset, size,
+and alignment against the layouts used to emit C. All structures begin with a
+byte size and ABI revision. Tables are append-only: consumers read only fields
+covered by the advertised size. Byte spans are borrowed for one call or
+callback, opaque operation handles are plugin-owned, and no allocator
+ownership, Rust value, future, exception, or panic crosses the ABI.
 
 An accepted asynchronous operation gets a nonzero handle and produces zero or
 more progress callbacks followed by exactly one completion callback. Callbacks
@@ -35,25 +39,26 @@ Consumers reject null required slots before calling them.
 
 ## Typed Rust translation
 
-`aardvark-plugin-sdk::typed` provides owned Rust requests and results beside
-the raw ABI request and length-prefixed `wire` codec. The typed interface
-covers the built-in Location operations (connect, browse, download, upload,
-rename, and delete) and archive operations (browse, extract, and create).
-Translation owns the v0 operation numbers, payload version, positional fields,
-and result triples; Rust values remain on their side of the FFI seam.
-Location implementations can implement `TypedLocationPlugin` and export
-through `AbiAdapter::export_typed_location`; archive implementations can use
-`TypedArchivePlugin` and `AbiAdapter::export_typed_archive`. In both cases the
-stable ABI adapter performs translation before invoking implementation code.
-The raw `Plugin` interface remains available for adapters that have not
-migrated.
+`aardvark-plugin-sdk::typed` is the Rust authoring interface. It provides owned
+Location requests (connect, browse, download, upload, rename, and delete) and
+archive requests (browse, extract, and create), with matching typed results.
+Location implementations implement `TypedLocationPlugin` and export through
+`AbiAdapter::export_typed_location`; archive implementations use
+`TypedArchivePlugin` and `AbiAdapter::export_typed_archive`.
 
-`Request::to_raw` and `Request::from_raw` preserve the frozen v0 bytes. The raw
-`aardvark-plugin-api` structures and SDK `Request`/`wire` interfaces remain
-available for existing adapters. Built-in typed payloads are limited to 16 MiB.
-Malformed data returns `INVALID_ARGUMENT`, unknown operations and payload
-versions return `UNSUPPORTED`, and payloads over the limit return
-`RESOURCE_LIMIT`, with stable diagnostics from the translation error.
+The stable ABI adapter translates before invoking implementation code.
+Operation numbers, payload versions, positional fields, validation, and
+native-path encoding stay inside that deep module; plugin implementations do
+not receive them. The SDK intentionally exposes no raw Rust authoring
+interface or field codec. Authors needing another systems language implement
+the stable C header directly.
+
+The schema-driven translation validates each declared field type before
+constructing typed requests and preserves all frozen v0 bytes. Built-in payloads
+are limited to 16 MiB. Malformed data returns `INVALID_ARGUMENT`, unknown
+operations and payload versions return `UNSUPPORTED`, and oversized payloads
+return `RESOURCE_LIMIT`, with stable diagnostics from the translation error.
+Golden round-trip and malformed-payload tests cover every frozen v0 operation.
 
 Typed paths are `PathBuf` values. Translation uses native path bytes on Unix
 and little-endian native UTF-16 code units on Windows, so it never requires a

@@ -13,10 +13,7 @@
 
 use core::ffi::c_void;
 
-/// Current pre-1.0 ABI revision.
-pub const ABI_VERSION: u32 = 0;
-/// Versioned symbol exported by an ABI v0 plugin.
-pub const ENTRY_POINT_SYMBOL: &[u8] = b"aardvark_plugin_entry_v0\0";
+include!(concat!(env!("OUT_DIR"), "/abi_v0_generated.rs"));
 
 /// Prefix for every append-only ABI structure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -77,16 +74,16 @@ impl ByteSpan {
 pub struct Status(pub i32);
 
 impl Status {
-    pub const OK: Self = Self(0);
-    pub const INVALID_ARGUMENT: Self = Self(1);
-    pub const INCOMPATIBLE_ABI: Self = Self(2);
-    pub const UNSUPPORTED: Self = Self(3);
-    pub const CANCELLED: Self = Self(4);
-    pub const IO: Self = Self(5);
-    pub const CORRUPT_DATA: Self = Self(6);
-    pub const RESOURCE_LIMIT: Self = Self(7);
-    pub const PLUGIN_PANICKED: Self = Self(8);
-    pub const INTERNAL: Self = Self(9);
+    pub const OK: Self = Self(status_value::OK);
+    pub const INVALID_ARGUMENT: Self = Self(status_value::INVALID_ARGUMENT);
+    pub const INCOMPATIBLE_ABI: Self = Self(status_value::INCOMPATIBLE_ABI);
+    pub const UNSUPPORTED: Self = Self(status_value::UNSUPPORTED);
+    pub const CANCELLED: Self = Self(status_value::CANCELLED);
+    pub const IO: Self = Self(status_value::IO);
+    pub const CORRUPT_DATA: Self = Self(status_value::CORRUPT_DATA);
+    pub const RESOURCE_LIMIT: Self = Self(status_value::RESOURCE_LIMIT);
+    pub const PLUGIN_PANICKED: Self = Self(status_value::PLUGIN_PANICKED);
+    pub const INTERNAL: Self = Self(status_value::INTERNAL);
 
     pub const fn is_ok(self) -> bool {
         self.0 == 0
@@ -96,33 +93,21 @@ impl Status {
 /// Opaque, plugin-assigned operation identity.
 pub type OperationHandle = u64;
 
-/// Capability flags negotiated from manifest and runtime table.
-pub mod capability {
-    pub const LOCATION_BROWSE: u64 = 1 << 0;
-    pub const ARCHIVE_BROWSE: u64 = 1 << 1;
-    pub const ARCHIVE_EXTRACT: u64 = 1 << 2;
-    pub const ARCHIVE_CREATE: u64 = 1 << 3;
-    pub const LOCATION_DOWNLOAD: u64 = 1 << 4;
-    pub const LOCATION_UPLOAD: u64 = 1 << 5;
-    pub const LOCATION_RENAME: u64 = 1 << 6;
-    pub const LOCATION_DELETE: u64 = 1 << 7;
-}
-
 /// Built-in operation kinds. Plugins may use values at or above 65,536.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]
 pub struct OperationKind(pub u32);
 
 impl OperationKind {
-    pub const ARCHIVE_BROWSE: Self = Self(1);
-    pub const ARCHIVE_EXTRACT: Self = Self(2);
-    pub const ARCHIVE_CREATE: Self = Self(3);
-    pub const LOCATION_CONNECT: Self = Self(4);
-    pub const LOCATION_BROWSE: Self = Self(5);
-    pub const LOCATION_DOWNLOAD: Self = Self(6);
-    pub const LOCATION_UPLOAD: Self = Self(7);
-    pub const LOCATION_RENAME: Self = Self(8);
-    pub const LOCATION_DELETE: Self = Self(9);
+    pub const ARCHIVE_BROWSE: Self = operation::ARCHIVE_BROWSE;
+    pub const ARCHIVE_EXTRACT: Self = operation::ARCHIVE_EXTRACT;
+    pub const ARCHIVE_CREATE: Self = operation::ARCHIVE_CREATE;
+    pub const LOCATION_CONNECT: Self = operation::LOCATION_CONNECT;
+    pub const LOCATION_BROWSE: Self = operation::LOCATION_BROWSE;
+    pub const LOCATION_DOWNLOAD: Self = operation::LOCATION_DOWNLOAD;
+    pub const LOCATION_UPLOAD: Self = operation::LOCATION_UPLOAD;
+    pub const LOCATION_RENAME: Self = operation::LOCATION_RENAME;
+    pub const LOCATION_DELETE: Self = operation::LOCATION_DELETE;
 }
 
 /// Unit attached to progress values.
@@ -131,9 +116,9 @@ impl OperationKind {
 pub struct ProgressUnit(pub u32);
 
 impl ProgressUnit {
-    pub const UNKNOWN: Self = Self(0);
-    pub const BYTES: Self = Self(1);
-    pub const ENTRIES: Self = Self(2);
+    pub const UNKNOWN: Self = Self(progress_value::UNKNOWN);
+    pub const BYTES: Self = Self(progress_value::BYTES);
+    pub const ENTRIES: Self = Self(progress_value::ENTRIES);
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -213,3 +198,11 @@ pub struct PluginApi {
 }
 
 pub type PluginEntry = unsafe extern "C" fn(host: *const HostApi) -> *const PluginApi;
+
+#[cfg(test)]
+mod generated_layout_tests {
+    #[test]
+    fn rust_layouts_match_the_schema_that_generates_the_c_contract() {
+        super::assert_generated_layouts();
+    }
+}

@@ -22,7 +22,7 @@ use aardvark_plugin_api::{
 };
 
 #[derive(Clone, Debug)]
-pub struct Request {
+struct RawRequest {
     pub kind: OperationKind,
     pub payload_version: u32,
     pub payload: Vec<u8>,
@@ -209,10 +209,10 @@ impl Reporter {
     }
 }
 
-pub trait Plugin: Send + Sync + 'static {
+trait RawPlugin: Send + Sync + 'static {
     fn run(
         &self,
-        request: Request,
+        request: RawRequest,
         cancellation: CancellationToken,
         reporter: Reporter,
     ) -> Result<Vec<u8>, PluginError>;
@@ -248,10 +248,10 @@ pub trait TypedArchivePlugin: Send + Sync + 'static {
 
 struct TypedLocationPluginAdapter<T>(T);
 
-impl<T: TypedLocationPlugin> Plugin for TypedLocationPluginAdapter<T> {
+impl<T: TypedLocationPlugin> RawPlugin for TypedLocationPluginAdapter<T> {
     fn run(
         &self,
-        request: Request,
+        request: RawRequest,
         cancellation: CancellationToken,
         reporter: Reporter,
     ) -> Result<Vec<u8>, PluginError> {
@@ -267,10 +267,10 @@ impl<T: TypedLocationPlugin> Plugin for TypedLocationPluginAdapter<T> {
 
 struct TypedArchivePluginAdapter<T>(T);
 
-impl<T: TypedArchivePlugin> Plugin for TypedArchivePluginAdapter<T> {
+impl<T: TypedArchivePlugin> RawPlugin for TypedArchivePluginAdapter<T> {
     fn run(
         &self,
-        request: Request,
+        request: RawRequest,
         cancellation: CancellationToken,
         reporter: Reporter,
     ) -> Result<Vec<u8>, PluginError> {
@@ -288,7 +288,7 @@ impl<T: TypedArchivePlugin> Plugin for TypedArchivePluginAdapter<T> {
 /// unloaded, matching the host's no-hot-unload policy.
 pub struct AbiAdapter {
     api: PluginApi,
-    plugin: Arc<dyn Plugin>,
+    plugin: Arc<dyn RawPlugin>,
     operations: Arc<Mutex<HashMap<OperationHandle, CancellationToken>>>,
     next_handle: AtomicU64,
 }
@@ -297,7 +297,7 @@ impl AbiAdapter {
     /// Leak an adapter and return its immutable ABI table.
     ///
     /// Calling this once from the versioned entry point is the intended use.
-    pub fn export(plugin_id: &str, capabilities: u64, plugin: impl Plugin) -> *const PluginApi {
+    fn export(plugin_id: &str, capabilities: u64, plugin: impl RawPlugin) -> *const PluginApi {
         let id: &'static [u8] = Box::leak(plugin_id.as_bytes().to_vec().into_boxed_slice());
         let mut adapter = Box::new(Self {
             api: PluginApi {
@@ -416,7 +416,7 @@ impl AbiAdapter {
             handle,
             active: Mutex::new(true),
         });
-        let owned_request = Request {
+        let owned_request = RawRequest {
             kind: request.kind,
             payload_version: request.payload_version,
             payload,
@@ -505,7 +505,7 @@ impl AbiAdapter {
 }
 
 /// Length-prefixed field codec for interface payloads.
-pub mod wire {
+mod wire {
     use super::PluginError;
 
     pub fn encode(fields: &[&[u8]]) -> Result<Vec<u8>, PluginError> {
@@ -566,20 +566,20 @@ pub mod wire {
 
 /// Typed contracts for the built-in native-plugin operations.
 ///
-/// This module is the translation seam beside the raw [`Request`] and
-/// [`wire`] interfaces. It owns ABI v0 operation numbers, positional fields,
-/// payload versions, native-path encoding, and validation. The resulting Rust
-/// values never cross the C ABI.
+/// This module is the authoring interface at the native ABI seam. It owns
+/// domain-shaped requests and results; the adapter keeps ABI operation numbers,
+/// positional fields, payload versions, native-path encoding, and validation
+/// inside its implementation. Rust values never cross the C ABI.
 pub mod typed {
     use std::{
         fmt,
         path::{Path, PathBuf},
     };
 
-    use aardvark_plugin_api::{OperationKind, Status};
+    use aardvark_plugin_api::{FieldKind, OperationKind, Status, operation};
     use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-    use super::{PluginError, Request as RawRequest, wire};
+    use super::{PluginError, RawRequest, wire};
 
     /// Largest built-in interface payload accepted by the typed seam.
     pub const MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
@@ -755,7 +755,8 @@ pub mod typed {
     }
 
     impl Request {
-        pub fn to_raw(&self) -> Result<RawRequest, PluginError> {
+        #[cfg(any(test, feature = "contract-test-support"))]
+        pub(crate) fn to_raw(&self) -> Result<RawRequest, PluginError> {
             preflight_request(self)?;
             let (kind, mut fields) = match self {
                 Self::Location(request) => encode_location_request(request)?,
@@ -779,6 +780,7 @@ pub mod typed {
                 ),
             };
             let field_refs = fields.iter().map(Vec::as_slice).collect::<Vec<_>>();
+            validate_schema(kind, 0, field_refs.len())?;
             let encoded = wire::encode(&field_refs);
             drop(field_refs);
             // The location fields can contain a password. Keep only the raw
@@ -795,15 +797,15 @@ pub mod typed {
             })
         }
 
-        pub fn from_raw(mut raw: RawRequest) -> Result<Self, PluginError> {
+        pub(crate) fn from_raw(mut raw: RawRequest) -> Result<Self, PluginError> {
             let result = (|| {
-                if !is_supported_operation(raw.kind) {
+                let Some(metadata) = operation::metadata(raw.kind) else {
                     return Err(PluginError::new(
                         Status::UNSUPPORTED,
                         "unsupported native-plugin operation",
                     ));
-                }
-                if raw.payload_version != 0 {
+                };
+                if raw.payload_version != metadata.payload_version {
                     return Err(PluginError::new(
                         Status::UNSUPPORTED,
                         "unsupported native-plugin payload version",
@@ -811,22 +813,23 @@ pub mod typed {
                 }
                 enforce_payload_limit(raw.payload.len())?;
                 let fields = wire::decode(&raw.payload)?;
+                validate_schema(raw.kind, raw.payload_version, fields.len())?;
+                let fields = validate_schema_fields(raw.kind, &fields)?;
                 if raw.kind == OperationKind::ARCHIVE_BROWSE {
-                    require_fields(&fields, 1, "archive browse")?;
                     Ok(Self::Archive(ArchiveRequest::Browse {
-                        archive: decode_native_path(fields[0])?,
+                        archive: expect_native_path(fields.into_iter().next())?,
                     }))
                 } else if raw.kind == OperationKind::ARCHIVE_EXTRACT {
-                    require_fields(&fields, 2, "archive extract")?;
+                    let mut fields = fields.into_iter();
                     Ok(Self::Archive(ArchiveRequest::Extract {
-                        archive: decode_native_path(fields[0])?,
-                        destination: decode_native_path(fields[1])?,
+                        archive: expect_native_path(fields.next())?,
+                        destination: expect_native_path(fields.next())?,
                     }))
                 } else if raw.kind == OperationKind::ARCHIVE_CREATE {
-                    require_fields(&fields, 2, "archive create")?;
+                    let mut fields = fields.into_iter();
                     Ok(Self::Archive(ArchiveRequest::Create {
-                        source: decode_native_path(fields[0])?,
-                        archive: decode_native_path(fields[1])?,
+                        source: expect_native_path(fields.next())?,
+                        archive: expect_native_path(fields.next())?,
                     }))
                 } else if matches!(
                     raw.kind,
@@ -837,7 +840,7 @@ pub mod typed {
                         | OperationKind::LOCATION_RENAME
                         | OperationKind::LOCATION_DELETE
                 ) {
-                    decode_location_request(raw.kind, &fields).map(Self::Location)
+                    decode_location_request(raw.kind, fields).map(Self::Location)
                 } else {
                     unreachable!("operation kind was validated before payload decoding")
                 }
@@ -850,7 +853,7 @@ pub mod typed {
     }
 
     impl OperationResult {
-        pub fn to_raw(&self) -> Result<Vec<u8>, PluginError> {
+        pub(crate) fn to_raw(&self) -> Result<Vec<u8>, PluginError> {
             preflight_result(self)?;
             let payload = match self {
                 Self::Location(LocationResult::Connected { display_name }) => {
@@ -870,7 +873,8 @@ pub mod typed {
             Ok(payload)
         }
 
-        pub fn from_raw(request: &Request, payload: Vec<u8>) -> Result<Self, PluginError> {
+        #[cfg(any(test, feature = "contract-test-support"))]
+        pub(crate) fn from_raw(request: &Request, payload: Vec<u8>) -> Result<Self, PluginError> {
             enforce_payload_limit(payload.len())?;
             match request {
                 Request::Location(LocationRequest::Connect { .. }) => {
@@ -928,6 +932,7 @@ pub mod typed {
         wire::encode(&fields)
     }
 
+    #[cfg(any(test, feature = "contract-test-support"))]
     fn preflight_request(request: &Request) -> Result<(), PluginError> {
         let mut size = PayloadSize::new();
         match request {
@@ -1036,6 +1041,7 @@ pub mod typed {
             self.finish()
         }
 
+        #[cfg(any(test, feature = "contract-test-support"))]
         fn add_connection(&mut self, connection: &LocationConnection) -> Result<(), PluginError> {
             if connection.host.is_empty() {
                 return Err(PluginError::invalid("host is empty"));
@@ -1070,6 +1076,7 @@ pub mod typed {
         )
     }
 
+    #[cfg(any(test, feature = "contract-test-support"))]
     fn decode_archive_entries(payload: &[u8]) -> Result<Vec<ArchiveEntry>, PluginError> {
         let fields = wire::decode(payload)?;
         if !fields.len().is_multiple_of(3) {
@@ -1101,6 +1108,7 @@ pub mod typed {
             .collect()
     }
 
+    #[cfg(any(test, feature = "contract-test-support"))]
     fn encode_location_request(
         request: &LocationRequest,
     ) -> Result<(OperationKind, Vec<Vec<u8>>), PluginError> {
@@ -1170,6 +1178,7 @@ pub mod typed {
         Ok((kind, fields))
     }
 
+    #[cfg(any(test, feature = "contract-test-support"))]
     fn encode_connection(connection: &LocationConnection) -> Result<Vec<Vec<u8>>, PluginError> {
         if connection.host.is_empty() {
             return Err(PluginError::invalid("host is empty"));
@@ -1198,86 +1207,59 @@ pub mod typed {
 
     fn decode_location_request(
         kind: OperationKind,
-        fields: &[&[u8]],
+        fields: Vec<ValidatedField>,
     ) -> Result<LocationRequest, PluginError> {
-        let expected = if kind == OperationKind::LOCATION_CONNECT {
-            7
-        } else if kind == OperationKind::LOCATION_BROWSE {
-            8
-        } else {
-            9
-        };
-        require_fields(fields, expected, "location request")?;
-        let connection = decode_connection(fields)?;
+        let mut fields = fields.into_iter();
+        let connection = decode_connection(&mut fields)?;
         if kind == OperationKind::LOCATION_CONNECT {
             Ok(LocationRequest::Connect { connection })
         } else if kind == OperationKind::LOCATION_BROWSE {
             Ok(LocationRequest::Browse {
                 connection,
-                path: remote_string(fields[7], "browse path")?,
+                path: expect_text(fields.next())?,
             })
         } else if kind == OperationKind::LOCATION_DOWNLOAD {
             Ok(LocationRequest::Download {
                 connection,
-                remote: remote_string(fields[7], "remote path")?,
-                local: decode_native_path(fields[8])?,
+                remote: expect_text(fields.next())?,
+                local: expect_native_path(fields.next())?,
             })
         } else if kind == OperationKind::LOCATION_UPLOAD {
             Ok(LocationRequest::Upload {
                 connection,
-                local: decode_native_path(fields[7])?,
-                remote: remote_string(fields[8], "remote path")?,
+                local: expect_native_path(fields.next())?,
+                remote: expect_text(fields.next())?,
             })
         } else if kind == OperationKind::LOCATION_RENAME {
             Ok(LocationRequest::Rename {
                 connection,
-                from: remote_string(fields[7], "source path")?,
-                to: remote_string(fields[8], "destination path")?,
+                from: expect_text(fields.next())?,
+                to: expect_text(fields.next())?,
             })
         } else {
-            let kind = match fields[8] {
-                b"file" => DeleteKind::File,
-                b"directory" => DeleteKind::Directory,
-                _ => {
-                    return Err(PluginError::invalid(
-                        "delete kind must be file or directory",
-                    ));
-                }
-            };
             Ok(LocationRequest::Delete {
                 connection,
-                path: remote_string(fields[7], "delete path")?,
-                kind,
+                path: expect_text(fields.next())?,
+                kind: expect_delete_kind(fields.next())?,
             })
         }
     }
 
-    fn decode_connection(fields: &[&[u8]]) -> Result<LocationConnection, PluginError> {
-        let host = command_string(fields[0], "host")?;
+    fn decode_connection(
+        fields: &mut impl Iterator<Item = ValidatedField>,
+    ) -> Result<LocationConnection, PluginError> {
+        let host = expect_text(fields.next())?;
         if host.is_empty() {
             return Err(PluginError::invalid("host is empty"));
         }
-        let port = utf8(fields[1], "port")?
-            .parse()
-            .map_err(|_| PluginError::invalid("invalid port"))?;
-        let security = match fields[2] {
-            b"ftp" => Security::Plain,
-            b"ftps" => Security::ExplicitTls,
-            _ => return Err(PluginError::invalid("scheme must be ftp or ftps")),
-        };
-        let mode = match fields[3] {
-            b"passive" => DataMode::Passive,
-            b"active" => DataMode::Active,
-            _ => return Err(PluginError::invalid("data mode must be passive or active")),
-        };
         Ok(LocationConnection {
             host,
-            port,
-            security,
-            mode,
-            username: credential(fields[4], "username")?,
-            password: credential(fields[5], "password")?,
-            additional_trust_root: fields[6].to_vec(),
+            port: expect_port(fields.next())?,
+            security: expect_security(fields.next())?,
+            mode: expect_data_mode(fields.next())?,
+            username: expect_credential(fields.next())?,
+            password: expect_credential(fields.next())?,
+            additional_trust_root: expect_bytes(fields.next())?,
         })
     }
 
@@ -1287,6 +1269,7 @@ pub mod typed {
             .map_err(|_| PluginError::invalid(format!("{name} is not UTF-8")))
     }
 
+    #[cfg(any(test, feature = "contract-test-support"))]
     fn command_bytes(value: &str, name: &str) -> Result<Vec<u8>, PluginError> {
         validate_command(value, name)?;
         Ok(value.as_bytes().to_vec())
@@ -1305,12 +1288,9 @@ pub mod typed {
         Ok(value.into())
     }
 
+    #[cfg(any(test, feature = "contract-test-support"))]
     fn remote_bytes(value: &str, name: &str) -> Result<Vec<u8>, PluginError> {
         command_bytes(value, name)
-    }
-
-    fn remote_string(bytes: &[u8], name: &str) -> Result<String, PluginError> {
-        command_string(bytes, name)
     }
 
     fn validate_command(value: &str, name: &str) -> Result<(), PluginError> {
@@ -1327,33 +1307,162 @@ pub mod typed {
         }
     }
 
+    #[cfg(any(test, feature = "contract-test-support"))]
     fn require_fields(
         fields: &[&[u8]],
         expected: usize,
         operation: &str,
     ) -> Result<(), PluginError> {
-        if fields.len() == expected {
+        require_field_count(fields.len(), expected, operation)
+    }
+
+    fn validate_schema(
+        kind: OperationKind,
+        payload_version: u32,
+        field_count: usize,
+    ) -> Result<(), PluginError> {
+        let metadata = operation::metadata(kind).ok_or_else(|| {
+            PluginError::new(Status::UNSUPPORTED, "unsupported native-plugin operation")
+        })?;
+        if payload_version != metadata.payload_version {
+            return Err(PluginError::new(
+                Status::UNSUPPORTED,
+                "unsupported native-plugin payload version",
+            ));
+        }
+        require_field_count(field_count, metadata.fields.len(), metadata.interface)
+    }
+
+    enum ValidatedField {
+        Text(String),
+        Port(u16),
+        Security(Security),
+        DataMode(DataMode),
+        Credential(Credential),
+        Bytes(Vec<u8>),
+        NativePath(PathBuf),
+        DeleteKind(DeleteKind),
+    }
+
+    fn validate_schema_fields(
+        kind: OperationKind,
+        fields: &[&[u8]],
+    ) -> Result<Vec<ValidatedField>, PluginError> {
+        let metadata = operation::metadata(kind).expect("operation kind was validated");
+        metadata
+            .fields
+            .iter()
+            .zip(fields)
+            .map(|(schema, bytes)| match schema.kind {
+                FieldKind::Utf8 => utf8(bytes, schema.name).map(ValidatedField::Text),
+                FieldKind::CommandText | FieldKind::RemotePath => {
+                    command_string(bytes, schema.name).map(ValidatedField::Text)
+                }
+                FieldKind::U16 => utf8(bytes, schema.name)?
+                    .parse::<u16>()
+                    .map(ValidatedField::Port)
+                    .map_err(|_| PluginError::invalid("invalid port")),
+                FieldKind::Security => match *bytes {
+                    b"ftp" => Ok(ValidatedField::Security(Security::Plain)),
+                    b"ftps" => Ok(ValidatedField::Security(Security::ExplicitTls)),
+                    _ => Err(PluginError::invalid("scheme must be ftp or ftps")),
+                },
+                FieldKind::DataMode => match *bytes {
+                    b"passive" => Ok(ValidatedField::DataMode(DataMode::Passive)),
+                    b"active" => Ok(ValidatedField::DataMode(DataMode::Active)),
+                    _ => Err(PluginError::invalid("data mode must be passive or active")),
+                },
+                FieldKind::Credential => {
+                    credential(bytes, schema.name).map(ValidatedField::Credential)
+                }
+                FieldKind::Bytes => Ok(ValidatedField::Bytes(bytes.to_vec())),
+                FieldKind::NativePath => decode_native_path(bytes).map(ValidatedField::NativePath),
+                FieldKind::DeleteKind => match *bytes {
+                    b"file" => Ok(ValidatedField::DeleteKind(DeleteKind::File)),
+                    b"directory" => Ok(ValidatedField::DeleteKind(DeleteKind::Directory)),
+                    _ => Err(PluginError::invalid(
+                        "delete kind must be file or directory",
+                    )),
+                },
+            })
+            .collect()
+    }
+
+    fn schema_decoder_mismatch() -> PluginError {
+        PluginError::new(
+            Status::INTERNAL,
+            "ABI schema does not match typed request decoder",
+        )
+    }
+
+    fn expect_text(field: Option<ValidatedField>) -> Result<String, PluginError> {
+        match field {
+            Some(ValidatedField::Text(value)) => Ok(value),
+            _ => Err(schema_decoder_mismatch()),
+        }
+    }
+
+    fn expect_port(field: Option<ValidatedField>) -> Result<u16, PluginError> {
+        match field {
+            Some(ValidatedField::Port(value)) => Ok(value),
+            _ => Err(schema_decoder_mismatch()),
+        }
+    }
+
+    fn expect_security(field: Option<ValidatedField>) -> Result<Security, PluginError> {
+        match field {
+            Some(ValidatedField::Security(value)) => Ok(value),
+            _ => Err(schema_decoder_mismatch()),
+        }
+    }
+
+    fn expect_data_mode(field: Option<ValidatedField>) -> Result<DataMode, PluginError> {
+        match field {
+            Some(ValidatedField::DataMode(value)) => Ok(value),
+            _ => Err(schema_decoder_mismatch()),
+        }
+    }
+
+    fn expect_credential(field: Option<ValidatedField>) -> Result<Credential, PluginError> {
+        match field {
+            Some(ValidatedField::Credential(value)) => Ok(value),
+            _ => Err(schema_decoder_mismatch()),
+        }
+    }
+
+    fn expect_bytes(field: Option<ValidatedField>) -> Result<Vec<u8>, PluginError> {
+        match field {
+            Some(ValidatedField::Bytes(value)) => Ok(value),
+            _ => Err(schema_decoder_mismatch()),
+        }
+    }
+
+    fn expect_native_path(field: Option<ValidatedField>) -> Result<PathBuf, PluginError> {
+        match field {
+            Some(ValidatedField::NativePath(value)) => Ok(value),
+            _ => Err(schema_decoder_mismatch()),
+        }
+    }
+
+    fn expect_delete_kind(field: Option<ValidatedField>) -> Result<DeleteKind, PluginError> {
+        match field {
+            Some(ValidatedField::DeleteKind(value)) => Ok(value),
+            _ => Err(schema_decoder_mismatch()),
+        }
+    }
+
+    fn require_field_count(
+        actual: usize,
+        expected: usize,
+        operation: &str,
+    ) -> Result<(), PluginError> {
+        if actual == expected {
             Ok(())
         } else {
             Err(PluginError::invalid(format!(
                 "{operation} payload requires {expected} fields"
             )))
         }
-    }
-
-    fn is_supported_operation(kind: OperationKind) -> bool {
-        matches!(
-            kind,
-            OperationKind::ARCHIVE_BROWSE
-                | OperationKind::ARCHIVE_EXTRACT
-                | OperationKind::ARCHIVE_CREATE
-                | OperationKind::LOCATION_CONNECT
-                | OperationKind::LOCATION_BROWSE
-                | OperationKind::LOCATION_DOWNLOAD
-                | OperationKind::LOCATION_UPLOAD
-                | OperationKind::LOCATION_RENAME
-                | OperationKind::LOCATION_DELETE
-        )
     }
 
     fn enforce_payload_limit(len: usize) -> Result<(), PluginError> {
@@ -1440,3 +1549,47 @@ pub mod typed {
         Ok(PathBuf::from(OsString::from_wide(&wide)))
     }
 }
+
+/// Helpers for black-box ABI conformance tests.
+///
+/// This feature-gated module is not part of the plugin authoring interface.
+#[cfg(feature = "contract-test-support")]
+pub mod contract_test {
+    use aardvark_plugin_api::OperationKind;
+
+    use super::{PluginError, typed, wire};
+
+    pub struct EncodedRequest {
+        pub kind: OperationKind,
+        pub payload_version: u32,
+        pub payload: Vec<u8>,
+    }
+
+    pub fn encode_request(request: &typed::Request) -> Result<EncodedRequest, PluginError> {
+        request.to_raw().map(|raw| EncodedRequest {
+            kind: raw.kind,
+            payload_version: raw.payload_version,
+            payload: raw.payload,
+        })
+    }
+
+    pub fn decode_result(
+        request: &typed::Request,
+        payload: Vec<u8>,
+    ) -> Result<typed::OperationResult, PluginError> {
+        typed::OperationResult::from_raw(request, payload)
+    }
+
+    pub fn encode_fields(fields: &[&[u8]]) -> Result<Vec<u8>, PluginError> {
+        wire::encode(fields)
+    }
+
+    pub fn decode_fields(payload: &[u8]) -> Result<Vec<&[u8]>, PluginError> {
+        wire::decode(payload)
+    }
+}
+
+#[cfg(test)]
+mod conformance_tests;
+#[cfg(test)]
+mod typed_contract_tests;

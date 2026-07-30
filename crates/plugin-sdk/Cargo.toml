@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+contract-test-support = []
+
 [dependencies]
 aardvark-plugin-api = { path = "../plugin-api" }
 zeroize = "1.8.2"

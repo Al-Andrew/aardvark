@@ -17,11 +17,11 @@ use aardvark_plugin_api::{
 };
 use aardvark_plugin_host::{LoadedPlugin, discover, platform_library_name};
 use aardvark_plugin_sdk::{
+    contract_test::{decode_fields, decode_result, encode_fields, encode_request},
     typed::{
         Credential, DataMode, DeleteKind, LocationConnection, LocationRequest, LocationResult,
         OperationResult, Request as TypedRequest, Security,
     },
-    wire,
 };
 use libunftp::ServerBuilder;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
@@ -54,7 +54,7 @@ unsafe extern "C" fn complete(
 
 #[allow(unsafe_code)]
 fn invoke(kind: OperationKind, fields: &[&[u8]]) -> (Status, Vec<u8>, Vec<u8>) {
-    let payload = wire::encode(fields).unwrap();
+    let payload = encode_fields(fields).unwrap();
     invoke_request(kind, 0, &payload)
 }
 
@@ -93,11 +93,10 @@ fn invoke_request(
 
 fn invoke_typed_location(request: LocationRequest) -> (Status, Option<LocationResult>, Vec<u8>) {
     let typed = TypedRequest::Location(request);
-    let raw = typed.to_raw().unwrap();
+    let raw = encode_request(&typed).unwrap();
     let (status, payload, error) = invoke_request(raw.kind, raw.payload_version, &raw.payload);
     let result = (status == Status::OK).then(|| {
-        let OperationResult::Location(result) = OperationResult::from_raw(&typed, payload).unwrap()
-        else {
+        let OperationResult::Location(result) = decode_result(&typed, payload).unwrap() else {
             unreachable!("Location request produced a non-Location result")
         };
         result
@@ -167,7 +166,7 @@ unsafe extern "C" fn cancelling_complete(
 fn invoke_cancel_typed_location_on_progress(
     request: LocationRequest,
 ) -> (Status, Vec<u8>, Vec<u8>) {
-    let raw = TypedRequest::Location(request).to_raw().unwrap();
+    let raw = encode_request(&TypedRequest::Location(request)).unwrap();
     invoke_cancel_on_progress_request(raw.kind, raw.payload_version, &raw.payload)
 }
 
@@ -214,7 +213,7 @@ fn invoke_cancel_after(
     fields: &[&[u8]],
     delay: Duration,
 ) -> (Status, Vec<u8>, Vec<u8>) {
-    let payload = wire::encode(fields).unwrap();
+    let payload = encode_fields(fields).unwrap();
     let request = OperationRequest {
         header: ApiHeader::for_type::<OperationRequest>(),
         kind,
@@ -755,7 +754,7 @@ fn packaged_cdylib_is_discovered_loaded_and_invoked_by_the_plugin_host() {
     let (address, server) = scripted_server(Mode::Passive, true);
     let fields = connection_fields(address, b"passive", b"secret");
     let refs: Vec<&[u8]> = fields[..7].iter().map(Vec::as_slice).collect();
-    let payload = wire::encode(&refs).unwrap();
+    let payload = encode_fields(&refs).unwrap();
     let completion = loaded
         .start(OperationKind::LOCATION_CONNECT, 0, &payload)
         .unwrap()
@@ -776,7 +775,7 @@ fn browse_crosses_the_native_abi_in_passive_and_real_active_modes() {
         let (status, payload, error) = invoke(OperationKind::LOCATION_BROWSE, &refs);
         assert_eq!(status, Status::OK, "{}", String::from_utf8_lossy(&error));
         assert!(error.is_empty());
-        let entries = wire::decode(&payload).unwrap();
+        let entries = decode_fields(&payload).unwrap();
         assert_eq!(entries.len(), 1);
         assert!(entries[0].ends_with(b"hello.txt"));
         server.join().unwrap();
@@ -976,7 +975,7 @@ fn explicit_ftps_validates_trust_and_hostname() {
     let refs: Vec<&[u8]> = trusted[..7].iter().map(Vec::as_slice).collect();
     let (status, payload, error) = invoke(OperationKind::LOCATION_CONNECT, &refs);
     assert_eq!(status, Status::OK, "{}", String::from_utf8_lossy(&error));
-    assert_eq!(wire::decode(&payload).unwrap(), [b"FTPS (TLS encrypted)"]);
+    assert_eq!(decode_fields(&payload).unwrap(), [b"FTPS (TLS encrypted)"]);
 
     let mut untrusted = server.fields();
     untrusted[6].clear();

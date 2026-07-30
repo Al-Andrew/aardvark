@@ -19,6 +19,7 @@ tar = "0.4.44"
 zip = { version = "8.2.0", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
+aardvark-plugin-sdk = { path = "../../crates/plugin-sdk", features = ["contract-test-support"] }
 tempfile = "3.27.0"
 
 [lints]

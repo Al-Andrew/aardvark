@@ -1,0 +1,49 @@
+# Frozen native-plugin ABI v0 metadata. This is the authoritative source for
+# numeric values, payload versions, positional schemas, capability names, and
+# the generated Rust/C contract artifacts.
+abi 0 aardvark_plugin_entry_v0
+
+status OK 0
+status INVALID_ARGUMENT 1
+status INCOMPATIBLE_ABI 2
+status UNSUPPORTED 3
+status CANCELLED 4
+status IO 5
+status CORRUPT_DATA 6
+status RESOURCE_LIMIT 7
+status PLUGIN_PANICKED 8
+status INTERNAL 9
+
+progress UNKNOWN 0
+progress BYTES 1
+progress ENTRIES 2
+
+capability LOCATION_BROWSE 0 location.browse
+capability ARCHIVE_BROWSE 1 archive.browse
+capability ARCHIVE_EXTRACT 2 archive.extract
+capability ARCHIVE_CREATE 3 archive.create
+capability LOCATION_DOWNLOAD 4 location.download
+capability LOCATION_UPLOAD 5 location.upload
+capability LOCATION_RENAME 6 location.rename
+capability LOCATION_DELETE 7 location.delete
+
+operation ARCHIVE_BROWSE 1 0 archive archive:native_path
+operation ARCHIVE_EXTRACT 2 0 archive archive:native_path,destination:native_path
+operation ARCHIVE_CREATE 3 0 archive source:native_path,archive:native_path
+operation LOCATION_CONNECT 4 0 location host:command_text,port:u16,security:security,data_mode:data_mode,username:credential,password:credential,trust_root:bytes
+operation LOCATION_BROWSE 5 0 location host:command_text,port:u16,security:security,data_mode:data_mode,username:credential,password:credential,trust_root:bytes,path:remote_path
+operation LOCATION_DOWNLOAD 6 0 location host:command_text,port:u16,security:security,data_mode:data_mode,username:credential,password:credential,trust_root:bytes,remote:remote_path,local:native_path
+operation LOCATION_UPLOAD 7 0 location host:command_text,port:u16,security:security,data_mode:data_mode,username:credential,password:credential,trust_root:bytes,local:native_path,remote:remote_path
+operation LOCATION_RENAME 8 0 location host:command_text,port:u16,security:security,data_mode:data_mode,username:credential,password:credential,trust_root:bytes,from:remote_path,to:remote_path
+operation LOCATION_DELETE 9 0 location host:command_text,port:u16,security:security,data_mode:data_mode,username:credential,password:credential,trust_root:bytes,path:remote_path,kind:delete_kind
+
+# Rust name, C name, then fields in ABI order. Pointer-like and function-pointer
+# types use the target pointer width. These declarations generate the C
+# structures and Rust offset/size/alignment assertions.
+layout ApiHeader aardvark_api_header size:u32,abi_version:u32
+layout ByteSpan aardvark_byte_span ptr:const_u8_ptr,len:usize
+layout Progress aardvark_progress completed:u64,total:u64,unit:progress_unit,_reserved:u32
+layout OperationRequest aardvark_operation_request header:ApiHeader,kind:operation_kind,payload_version:u32,payload:ByteSpan
+layout OperationCallbacks aardvark_operation_callbacks header:ApiHeader,context:void_ptr,progress:progress_callback,complete:completion_callback
+layout HostApi aardvark_host_api header:ApiHeader,_reserved:u64
+layout PluginApi aardvark_plugin_api header:ApiHeader,plugin_id:ByteSpan,capabilities:u64,plugin_context:void_ptr,shutdown:shutdown_fn,start_operation:start_operation_fn,cancel_operation:cancel_operation_fn
