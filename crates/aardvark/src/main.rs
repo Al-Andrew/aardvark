@@ -7,6 +7,7 @@ use std::{
 
 use aardvark::{
     execute_file_operation, execute_navigation, load_local_snapshot,
+    native_locations::production_location_runtime,
     scripting::{ScriptEffect, ScriptHost},
     shell::{DisabledClipboard, ShellComposition},
 };
@@ -80,7 +81,7 @@ fn smoke_test() -> AppResult<()> {
 async fn run_interactive() -> AppResult<()> {
     let mut config = Config::load_platform(&PlatformConfigPaths)?;
     let current_directory = std::env::current_dir()?;
-    let runtime = LocationRuntime::new();
+    let runtime = production_location_runtime()?;
     let initial = load_local_snapshot(&runtime, &current_directory).await?;
     let mut application = ApplicationState::new(initial.clone(), initial);
     let mut scripts = ScriptHost::new(ScriptLimits::default());

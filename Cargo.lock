@@ -7,6 +7,9 @@ name = "aardvark"
 version = "0.1.0"
 dependencies = [
  "aardvark-core",
+ "aardvark-plugin-api",
+ "aardvark-plugin-host",
+ "aardvark-plugin-sdk",
  "aardvark-scripting",
  "aardvark-terminal",
  "aardvark-tui",
@@ -14,6 +17,7 @@ dependencies = [
  "ratatui",
  "tempfile",
  "tokio",
+ "zip",
 ]
 
 [[package]]

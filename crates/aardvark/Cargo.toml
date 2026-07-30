@@ -7,6 +7,9 @@ publish.workspace = true
 
 [dependencies]
 aardvark-core = { path = "../core" }
+aardvark-plugin-api = { path = "../plugin-api" }
+aardvark-plugin-host = { path = "../plugin-host" }
+aardvark-plugin-sdk = { path = "../plugin-sdk" }
 aardvark-scripting = { path = "../scripting" }
 aardvark-terminal = { path = "../terminal" }
 aardvark-tui = { path = "../tui" }
@@ -16,6 +19,7 @@ tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "sync", "
 
 [dev-dependencies]
 tempfile = "3.27.0"
+zip = { version = "8.2.0", default-features = false, features = ["deflate"] }
 
 [lints]
 workspace = true

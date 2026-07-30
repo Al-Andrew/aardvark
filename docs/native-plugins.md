@@ -14,6 +14,10 @@ Linux. The host ABI revision must fall inside the manifest's inclusive
 `abi.min..=abi.max` range. The runtime table may not claim capabilities absent
 from the manifest.
 
+The application discovers packaged plugins in a `plugins` directory beside
+the executable. `AARDVARK_PLUGIN_DIR` overrides that root for development and
+custom packaging.
+
 ABI v0 exports `aardvark_plugin_entry_v0`. The stable C declarations are in
 `sdk/include/aardvark_plugin_v0.h`. That header and the Rust ABI metadata are
 generated from the frozen `crates/plugin-api/abi-v0.schema`; a parity test

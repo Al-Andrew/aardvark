@@ -13,6 +13,7 @@ use aardvark_core::{
 };
 use tokio::sync::mpsc;
 
+pub mod native_locations;
 pub mod scripting;
 pub mod shell;
 

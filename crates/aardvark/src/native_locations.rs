@@ -1,0 +1,518 @@
+use std::{
+    collections::HashMap,
+    error::Error,
+    ffi::{OsStr, OsString},
+    fmt,
+    path::{Component, Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use aardvark_core::location::{
+    AdapterFailureKind, Capabilities, Entry, EntryId, EntryKind, EntryMetadata, EntryReader,
+    ExistingEntryPolicy, ExternalEntry, IdentityFactory, LocationAdapter, LocationId,
+    LocationRuntime, LocationSession, PendingWrite, ProviderId, RuntimeError, RuntimeSession,
+    SessionFuture,
+};
+use aardvark_plugin_api::capability;
+use aardvark_plugin_host::{HostError, LoadedPlugin, discover};
+use aardvark_plugin_sdk::{
+    PluginError, client,
+    typed::{
+        ArchiveEntry as NativeEntry, ArchiveEntryKind, ArchiveRequest, ArchiveResult,
+        OperationResult, Request,
+    },
+};
+
+const ARCHIVE_INTERFACE: &str = "archive.v0";
+const PLUGIN_DIRECTORY_ENV: &str = "AARDVARK_PLUGIN_DIR";
+
+pub fn production_location_runtime() -> Result<LocationRuntime, NativeLocationError> {
+    if let Some(root) = std::env::var_os(PLUGIN_DIRECTORY_ENV) {
+        return load_native_location_runtime(Path::new(&root));
+    }
+    let bundled = std::env::current_exe()
+        .map_err(|source| {
+            NativeLocationError::Host(HostError::Io {
+                operation: "resolve executable path",
+                source,
+            })
+        })?
+        .parent()
+        .map(|parent| parent.join("plugins"));
+    match bundled {
+        Some(root) if root.is_dir() => load_native_location_runtime(&root),
+        _ => Ok(LocationRuntime::new()),
+    }
+}
+
+pub fn load_native_location_runtime(root: &Path) -> Result<LocationRuntime, NativeLocationError> {
+    let mut runtime = LocationRuntime::new();
+    for discovered in discover(root).map_err(NativeLocationError::Host)? {
+        if !discovered
+            .manifest
+            .interfaces
+            .iter()
+            .any(|interface| interface == ARCHIVE_INTERFACE)
+        {
+            continue;
+        }
+        let plugin = LoadedPlugin::load(&discovered).map_err(NativeLocationError::Host)?;
+        if plugin.capabilities() & capability::ARCHIVE_BROWSE == 0 {
+            return Err(NativeLocationError::MissingCapability {
+                plugin: plugin.id().to_owned(),
+                capability: "archive.browse",
+            });
+        }
+        runtime
+            .register(NativeArchiveAdapter::new(plugin)?)
+            .map_err(NativeLocationError::Runtime)?;
+    }
+    Ok(runtime)
+}
+
+#[derive(Debug)]
+pub enum NativeLocationError {
+    Host(HostError),
+    Runtime(RuntimeError),
+    Identity(aardvark_core::location::IdentityError),
+    MissingCapability {
+        plugin: String,
+        capability: &'static str,
+    },
+}
+
+impl fmt::Display for NativeLocationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Host(source) => write!(formatter, "native plugin host: {source}"),
+            Self::Runtime(source) => write!(formatter, "location runtime: {source}"),
+            Self::Identity(source) => write!(formatter, "native plugin identity: {source}"),
+            Self::MissingCapability { plugin, capability } => {
+                write!(formatter, "native plugin {plugin:?} lacks {capability}")
+            }
+        }
+    }
+}
+
+impl Error for NativeLocationError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Host(source) => Some(source),
+            Self::Runtime(source) => Some(source),
+            Self::Identity(source) => Some(source),
+            Self::MissingCapability { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct NativeArchiveAdapter {
+    inner: Arc<ArchiveInner>,
+}
+
+struct ArchiveInner {
+    plugin: LoadedPlugin,
+    identities: IdentityFactory,
+    next_identity: AtomicU64,
+    locations: Mutex<HashMap<LocationId, ArchiveLocation>>,
+    location_ids: Mutex<HashMap<ArchiveLocation, LocationId>>,
+    entries: Mutex<HashMap<EntryId, ArchiveNode>>,
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct ArchiveLocation {
+    archive: PathBuf,
+    prefix: PathBuf,
+}
+
+#[derive(Clone)]
+struct ArchiveNode {
+    path: PathBuf,
+    kind: EntryKind,
+    len: u64,
+}
+
+impl NativeArchiveAdapter {
+    fn new(plugin: LoadedPlugin) -> Result<Self, NativeLocationError> {
+        let identities =
+            IdentityFactory::new(plugin.id()).map_err(NativeLocationError::Identity)?;
+        Ok(Self {
+            inner: Arc::new(ArchiveInner {
+                plugin,
+                identities,
+                next_identity: AtomicU64::new(1),
+                locations: Mutex::new(HashMap::new()),
+                location_ids: Mutex::new(HashMap::new()),
+                entries: Mutex::new(HashMap::new()),
+            }),
+        })
+    }
+
+    fn session(&self, location: ArchiveLocation) -> ArchiveSession {
+        let identity = {
+            let mut location_ids = self
+                .inner
+                .location_ids
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            location_ids
+                .entry(location.clone())
+                .or_insert_with(|| {
+                    let serial = self.inner.next_identity.fetch_add(1, Ordering::Relaxed);
+                    self.inner
+                        .identities
+                        .location_from_bytes(serial.to_le_bytes())
+                })
+                .clone()
+        };
+        self.inner
+            .locations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(identity.clone())
+            .or_insert_with(|| location.clone());
+        ArchiveSession {
+            adapter: self.clone(),
+            identity,
+            location,
+        }
+    }
+
+    fn browse(&self, archive: &Path) -> Result<Vec<NativeEntry>, ArchiveAdapterError> {
+        let request = Request::Archive(ArchiveRequest::Browse {
+            archive: archive.to_owned(),
+        });
+        let encoded = client::encode_request(&request).map_err(ArchiveAdapterError::Translation)?;
+        let completion = self
+            .inner
+            .plugin
+            .start(encoded.kind, encoded.payload_version, &encoded.payload)
+            .map_err(ArchiveAdapterError::Host)?
+            .wait();
+        if !completion.status.is_ok() {
+            return Err(ArchiveAdapterError::Plugin {
+                status: completion.status.0,
+                message: completion.error,
+            });
+        }
+        match client::decode_result(&request, completion.payload)
+            .map_err(ArchiveAdapterError::Translation)?
+        {
+            OperationResult::Archive(ArchiveResult::Browse { entries }) => Ok(entries),
+            _ => Err(ArchiveAdapterError::UnexpectedResult),
+        }
+    }
+
+    fn runtime_error(operation: &'static str, source: ArchiveAdapterError) -> RuntimeError {
+        match source.classification() {
+            Some(classification) => {
+                RuntimeError::classified_adapter("archive", operation, classification, source)
+            }
+            None => RuntimeError::adapter("archive", operation, source),
+        }
+    }
+}
+
+impl LocationAdapter for NativeArchiveAdapter {
+    fn provider(&self) -> &ProviderId {
+        self.inner.identities.provider()
+    }
+
+    fn resolve(&self, location: &LocationId) -> Result<RuntimeSession, RuntimeError> {
+        let state = self
+            .inner
+            .locations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(location)
+            .cloned()
+            .ok_or_else(|| Self::runtime_error("resolve location", ArchiveAdapterError::Unknown))?;
+        Ok(RuntimeSession::from_runtime(ArchiveSession {
+            adapter: self.clone(),
+            identity: location.clone(),
+            location: state,
+        }))
+    }
+
+    fn open_entry(
+        &self,
+        location: &LocationId,
+        entry: &EntryId,
+    ) -> Result<RuntimeSession, RuntimeError> {
+        let node = self
+            .inner
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(entry)
+            .cloned()
+            .ok_or_else(|| Self::runtime_error("open entry", ArchiveAdapterError::Unknown))?;
+        if node.kind != EntryKind::Directory {
+            return Err(RuntimeError::UnsupportedEntry);
+        }
+        let parent = self
+            .inner
+            .locations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(location)
+            .cloned()
+            .ok_or_else(|| Self::runtime_error("open entry", ArchiveAdapterError::Unknown))?;
+        Ok(RuntimeSession::from_runtime(self.session(
+            ArchiveLocation {
+                archive: parent.archive,
+                prefix: node.path,
+            },
+        )))
+    }
+
+    fn supports_external_entry(&self, entry: &ExternalEntry) -> bool {
+        entry.local_path().is_some_and(supported_archive_path)
+    }
+
+    fn open_external_entry(&self, entry: ExternalEntry) -> Result<RuntimeSession, RuntimeError> {
+        let archive = entry
+            .local_path()
+            .ok_or(RuntimeError::UnsupportedEntry)?
+            .to_owned();
+        Ok(RuntimeSession::from_runtime(self.session(
+            ArchiveLocation {
+                archive,
+                prefix: PathBuf::new(),
+            },
+        )))
+    }
+}
+
+fn supported_archive_path(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    name.ends_with(".zip")
+        || name.ends_with(".tar")
+        || name.ends_with(".tar.gz")
+        || name.ends_with(".tgz")
+        || name.ends_with(".7z")
+}
+
+struct ArchiveSession {
+    adapter: NativeArchiveAdapter,
+    identity: LocationId,
+    location: ArchiveLocation,
+}
+
+impl LocationSession for ArchiveSession {
+    type Error = RuntimeError;
+
+    fn identity(&self) -> &LocationId {
+        &self.identity
+    }
+
+    fn display_name(&self) -> &OsStr {
+        self.location
+            .prefix
+            .file_name()
+            .or_else(|| self.location.archive.file_name())
+            .unwrap_or_else(|| self.location.archive.as_os_str())
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::READ_ONLY
+    }
+
+    fn list(&self) -> SessionFuture<'_, Vec<Entry>, Self::Error> {
+        Box::pin(async move {
+            let adapter = self.adapter.clone();
+            let archive = self.location.archive.clone();
+            let native_entries = tokio::task::spawn_blocking(move || adapter.browse(&archive))
+                .await
+                .map_err(|source| ArchiveAdapterError::Worker(source.to_string()))
+                .and_then(|result| result)
+                .map_err(|source| NativeArchiveAdapter::runtime_error("list location", source))?;
+            let mut visible: HashMap<OsString, ArchiveNode> = HashMap::new();
+            for native in native_entries {
+                let Ok(relative) = native.path.strip_prefix(&self.location.prefix) else {
+                    continue;
+                };
+                let relative = relative.to_owned();
+                let mut components = relative.components();
+                let Some(Component::Normal(name)) = components.next() else {
+                    continue;
+                };
+                let has_more = components.next().is_some();
+                let kind = if has_more {
+                    EntryKind::Directory
+                } else {
+                    match native.kind {
+                        ArchiveEntryKind::File => EntryKind::File,
+                        ArchiveEntryKind::Directory => EntryKind::Directory,
+                    }
+                };
+                let path = self.location.prefix.join(name);
+                visible
+                    .entry(name.to_owned())
+                    .and_modify(|node| {
+                        if kind == EntryKind::Directory {
+                            node.kind = EntryKind::Directory;
+                            node.len = 0;
+                        }
+                    })
+                    .or_insert(ArchiveNode {
+                        path,
+                        kind,
+                        len: if has_more { 0 } else { native.size },
+                    });
+            }
+            let mut entries = Vec::with_capacity(visible.len());
+            let mut registry = self
+                .adapter
+                .inner
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (name, node) in visible {
+                let entry = self
+                    .adapter
+                    .inner
+                    .identities
+                    .entry_from_native(&self.identity, node.path.as_os_str(), name, node.kind)
+                    .map_err(|_| {
+                        NativeArchiveAdapter::runtime_error(
+                            "list location",
+                            ArchiveAdapterError::InvalidEntry,
+                        )
+                    })?;
+                registry.insert(entry.id().clone(), node);
+                entries.push(entry);
+            }
+            Ok(entries)
+        })
+    }
+
+    fn inspect<'a>(&'a self, entry: &'a EntryId) -> SessionFuture<'a, EntryMetadata, Self::Error> {
+        Box::pin(async move {
+            self.adapter
+                .inner
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(entry)
+                .map(|node| EntryMetadata::new(node.kind, node.len))
+                .ok_or_else(|| {
+                    NativeArchiveAdapter::runtime_error(
+                        "inspect entry",
+                        ArchiveAdapterError::Unknown,
+                    )
+                })
+        })
+    }
+
+    fn open_read<'a>(&'a self, _entry: &'a EntryId) -> SessionFuture<'a, EntryReader, Self::Error> {
+        rejected("open archive entry for reading")
+    }
+
+    fn begin_write<'a>(
+        &'a self,
+        _name: &'a OsStr,
+    ) -> SessionFuture<'a, Box<dyn PendingWrite<Error = Self::Error>>, Self::Error> {
+        rejected("write inside archive")
+    }
+
+    fn create_directory<'a>(&'a self, _name: &'a OsStr) -> SessionFuture<'a, Entry, Self::Error> {
+        rejected("create directory inside archive")
+    }
+
+    fn rename<'a>(
+        &'a self,
+        _entry: &'a EntryId,
+        _new_name: &'a OsStr,
+        _existing: ExistingEntryPolicy,
+    ) -> SessionFuture<'a, Entry, Self::Error> {
+        rejected("rename archive entry")
+    }
+
+    fn delete<'a>(&'a self, _entry: &'a EntryId) -> SessionFuture<'a, (), Self::Error> {
+        rejected("delete archive entry")
+    }
+}
+
+fn rejected<'a, T>(operation: &'static str) -> SessionFuture<'a, T, RuntimeError> {
+    Box::pin(async move {
+        Err(NativeArchiveAdapter::runtime_error(
+            operation,
+            ArchiveAdapterError::ReadOnly(operation),
+        ))
+    })
+}
+
+#[derive(Debug)]
+enum ArchiveAdapterError {
+    Host(HostError),
+    Translation(PluginError),
+    Plugin { status: i32, message: String },
+    ReadOnly(&'static str),
+    Unknown,
+    InvalidEntry,
+    UnexpectedResult,
+    Worker(String),
+}
+
+impl fmt::Display for ArchiveAdapterError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Host(source) => write!(formatter, "native plugin host: {source}"),
+            Self::Translation(source) => write!(formatter, "native archive contract: {source}"),
+            Self::Plugin { status, message } => {
+                write!(
+                    formatter,
+                    "native archive failed with status {status}: {message}"
+                )
+            }
+            Self::ReadOnly(operation) => {
+                write!(
+                    formatter,
+                    "archive location is read-only and cannot {operation}"
+                )
+            }
+            Self::Unknown => formatter.write_str("unknown archive location or entry identity"),
+            Self::InvalidEntry => formatter.write_str("archive returned an invalid entry path"),
+            Self::UnexpectedResult => formatter.write_str("archive returned an unexpected result"),
+            Self::Worker(message) => write!(formatter, "archive worker failed: {message}"),
+        }
+    }
+}
+
+impl ArchiveAdapterError {
+    fn classification(&self) -> Option<AdapterFailureKind> {
+        let Self::Plugin { status, .. } = self else {
+            return None;
+        };
+        let status = aardvark_plugin_api::Status(*status);
+        if status == aardvark_plugin_api::Status::CORRUPT_DATA {
+            Some(AdapterFailureKind::CorruptData)
+        } else if status == aardvark_plugin_api::Status::RESOURCE_LIMIT {
+            Some(AdapterFailureKind::ResourceLimit)
+        } else if status == aardvark_plugin_api::Status::UNSUPPORTED {
+            Some(AdapterFailureKind::UnsupportedFormat)
+        } else if status == aardvark_plugin_api::Status::IO {
+            Some(AdapterFailureKind::Io)
+        } else {
+            None
+        }
+    }
+}
+
+impl Error for ArchiveAdapterError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Host(source) => Some(source),
+            Self::Translation(source) => Some(source),
+            _ => None,
+        }
+    }
+}
