@@ -2,7 +2,7 @@ use std::{collections::HashMap, error::Error, ffi::OsStr, fmt, path::Path, sync:
 
 use super::{
     Capabilities, Entry, EntryId, EntryMetadata, EntryReader, ExistingEntryPolicy, LocationId,
-    LocationSession, PendingWrite, ProviderId, SessionFuture, local::LocalLocation,
+    LocationSession, PendingWrite, ProviderId, PublishOutcome, SessionFuture, local::LocalLocation,
 };
 
 pub trait LocationAdapter: Send + Sync + 'static {
@@ -388,7 +388,7 @@ where
     fn commit(
         self: Box<Self>,
         existing: ExistingEntryPolicy,
-    ) -> SessionFuture<'static, Entry, Self::Error> {
+    ) -> SessionFuture<'static, PublishOutcome, Self::Error> {
         let Self { pending, provider } = *self;
         Box::pin(async move {
             pending

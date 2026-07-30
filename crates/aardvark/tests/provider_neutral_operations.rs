@@ -16,9 +16,12 @@ use aardvark_core::{
     location::{
         Capabilities, Entry, EntryId, EntryKind, EntryMetadata, EntryReader, ExistingEntryPolicy,
         IdentityFactory, LocationAdapter, LocationId, LocationRuntime, LocationSession, Mutation,
-        PendingWrite, ProviderId, RuntimeError, RuntimeSession, SessionFuture,
+        PendingWrite, ProviderId, PublishOutcome, RuntimeError, RuntimeSession, SessionFuture,
     },
-    operation::CancellationToken,
+    operation::{
+        CancellationToken, Confirmation, ConfirmationPolicy, ConflictPolicy, CopyRequest,
+        FileOperation, OperationConfig,
+    },
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -331,7 +334,7 @@ impl PendingWrite for MemoryPendingWrite {
     fn commit(
         self: Box<Self>,
         existing: ExistingEntryPolicy,
-    ) -> SessionFuture<'static, Entry, Self::Error> {
+    ) -> SessionFuture<'static, PublishOutcome, Self::Error> {
         Box::pin(async move {
             let key = self.name.to_string_lossy().as_bytes().to_vec();
             let entry = self
@@ -345,13 +348,20 @@ impl PendingWrite for MemoryPendingWrite {
                     .values()
                     .any(|(candidate, _)| candidate.name() == entry.name())
             {
-                return Err(FakeError("destination exists"));
+                let conflict = state
+                    .files
+                    .values()
+                    .find(|(candidate, _)| candidate.name() == entry.name())
+                    .expect("conflict was found")
+                    .0
+                    .clone();
+                return Ok(PublishOutcome::Conflict(conflict));
             }
             let contents = std::mem::take(&mut state.staged);
             state
                 .files
                 .insert(entry.id().clone(), (entry.clone(), contents));
-            Ok(entry)
+            Ok(PublishOutcome::Published(entry))
         })
     }
 
@@ -547,4 +557,60 @@ fn operation_runtime(source: &MemoryLocation, destination: &MemoryLocation) -> L
         .unwrap()
         .with_adapter(destination.clone())
         .unwrap()
+}
+
+#[tokio::test]
+async fn file_operation_preserves_both_post_transfer_refresh_failures() {
+    let source =
+        MemoryLocation::new("dual-refresh-source", "Source").with_file("source.txt", b"contents");
+    let destination = MemoryLocation::new("dual-refresh-destination", "Destination");
+    let runtime = operation_runtime(&source, &destination);
+    let entry = runtime
+        .resolve(&source.identity)
+        .unwrap()
+        .list()
+        .await
+        .unwrap()
+        .remove(0);
+    let request = CopyRequest::new(
+        entry.id().clone(),
+        destination.identity.clone(),
+        "target.txt",
+        ConflictPolicy::Fail,
+        Confirmation::NotConfirmed,
+    );
+    let refresh_source = source.clone();
+    let refresh_destination = destination.clone();
+    let mut injected = false;
+
+    let failure = FileOperation::new(
+        runtime,
+        OperationConfig::new(4, ConfirmationPolicy::NotRequired),
+    )
+    .unwrap()
+    .copy(&request, &CancellationToken::default(), move |_| {
+        if !injected {
+            refresh_source.fail_future_listings();
+            refresh_destination.fail_future_listings();
+            injected = true;
+        }
+    })
+    .await
+    .unwrap_err();
+
+    assert!(failure.transfer_completed());
+    let source_refresh = failure.source_refresh_error().unwrap();
+    let destination_refresh = failure.destination_refresh_error().unwrap();
+    assert!(
+        std::error::Error::source(source_refresh)
+            .unwrap()
+            .to_string()
+            .contains("dual-refresh-source")
+    );
+    assert!(
+        std::error::Error::source(destination_refresh)
+            .unwrap()
+            .to_string()
+            .contains("dual-refresh-destination")
+    );
 }

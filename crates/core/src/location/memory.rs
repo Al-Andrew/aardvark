@@ -16,7 +16,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use super::{
     Capabilities, Entry, EntryId, EntryKind, EntryMetadata, EntryReader, ExistingEntryPolicy,
     IdentityError, IdentityFactory, LocationAdapter, LocationId, LocationSession, PendingWrite,
-    ProviderId, RuntimeError, RuntimeSession, SessionFuture,
+    ProviderId, PublishOutcome, RuntimeError, RuntimeSession, SessionFuture,
 };
 
 #[derive(Clone)]
@@ -520,7 +520,7 @@ impl PendingWrite for MemoryPendingWrite {
     fn commit(
         self: Box<Self>,
         existing: ExistingEntryPolicy,
-    ) -> SessionFuture<'static, Entry, Self::Error> {
+    ) -> SessionFuture<'static, PublishOutcome, Self::Error> {
         Box::pin(async move {
             let mut state = self
                 .adapter
@@ -534,8 +534,15 @@ impl PendingWrite for MemoryPendingWrite {
                 .find(|(_, node)| node.entry.name() == self.name)
                 .map(|(id, _)| id.clone());
             if let Some(conflict) = conflict {
-                if existing == ExistingEntryPolicy::Fail {
-                    return Err(MemoryLocationError::Conflict(self.name));
+                let existing_entry = directory
+                    .entries
+                    .get(&conflict)
+                    .expect("conflicting entry was found in this directory")
+                    .entry
+                    .clone();
+                if existing == ExistingEntryPolicy::Fail || existing_entry.kind() != EntryKind::File
+                {
+                    return Ok(PublishOutcome::Conflict(existing_entry));
                 }
                 directory.entries.remove(&conflict);
             }
@@ -550,7 +557,7 @@ impl PendingWrite for MemoryPendingWrite {
                     child: None,
                 },
             );
-            Ok(entry)
+            Ok(PublishOutcome::Published(entry))
         })
     }
 

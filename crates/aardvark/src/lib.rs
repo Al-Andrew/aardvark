@@ -8,8 +8,9 @@ use aardvark_core::{
     },
     location::{LocationRuntime, LocationSession, RuntimeError},
     operation::{
-        CancellationToken, Confirmation, ConfirmationPolicy, CopyOutcome, OperationConfig,
-        OperationEngine, OperationError,
+        CancellationToken, Confirmation, ConfirmationPolicy, CopyDisposition, CopyOutcome,
+        CopyRequest, FileOperation, LocationRefresh, OperationConfig, OperationEngine,
+        OperationError,
     },
 };
 use tokio::sync::mpsc;
@@ -103,6 +104,10 @@ pub async fn execute_file_operation(
     cancellation: CancellationToken,
     sender: mpsc::UnboundedSender<Event>,
 ) {
+    if request.kind() == FileOperationKind::Copy {
+        execute_copy_file_operation(runtime, &request, &cancellation, &sender).await;
+        return;
+    }
     let source = match runtime.resolve(request.source()) {
         Ok(location) => location,
         Err(error) => {
@@ -133,11 +138,140 @@ pub async fn execute_file_operation(
             return;
         }
     };
-    execute_file_operation_with_sessions(&request, &source, &destination, &cancellation, &sender)
-        .await;
+    execute_move_file_operation(&request, &source, &destination, &cancellation, &sender).await;
 }
 
-async fn execute_file_operation_with_sessions<S, D>(
+async fn execute_copy_file_operation(
+    runtime: &LocationRuntime,
+    request: &FileOperationRequest,
+    cancellation: &CancellationToken,
+    sender: &mpsc::UnboundedSender<Event>,
+) {
+    let token = request.token();
+    let operation = FileOperation::new(
+        runtime.clone(),
+        OperationConfig::new(64 * 1024, ConfirmationPolicy::Require),
+    )
+    .expect("the built-in operation buffer is non-zero");
+    let mut skipped = 0;
+    let mut latest_refresh = None;
+    for entry in request.entries() {
+        let entry_id = entry.id().clone();
+        let progress_sender = sender.clone();
+        let copy = CopyRequest::new(
+            entry.id().clone(),
+            request.destination().clone(),
+            entry.name(),
+            request.conflict(),
+            Confirmation::Confirmed,
+        );
+        match operation
+            .copy(&copy, cancellation, move |progress| {
+                let _ = progress_sender.send(Event::OperationProgress {
+                    token,
+                    entry: entry_id.clone(),
+                    progress,
+                });
+            })
+            .await
+        {
+            Ok(outcome) => {
+                if outcome.disposition() == CopyDisposition::Skipped {
+                    skipped += 1;
+                }
+                latest_refresh = Some((outcome.source().clone(), outcome.destination().clone()));
+            }
+            Err(failure) if matches!(failure.error(), OperationError::Cancelled) => {
+                let _ = sender.send(Event::OperationCancelled { token });
+                return;
+            }
+            Err(failure) => {
+                let kind = operation_failure_kind(failure.error());
+                let transfer_completed = failure.transfer_completed();
+                let source_refreshed = failure.source().is_some();
+                let destination_refreshed = failure.destination().is_some();
+                let source_name = failure.source().map_or_else(
+                    || request.source_name().to_owned(),
+                    |refresh| refresh.display_name().to_owned(),
+                );
+                let destination_name = failure.destination().map_or_else(
+                    || request.destination_name().to_owned(),
+                    |refresh| refresh.display_name().to_owned(),
+                );
+                let summary = if transfer_completed {
+                    match (source_refreshed, destination_refreshed) {
+                        (false, false) => {
+                            "operation completed, but both panels failed to refresh".to_owned()
+                        }
+                        (false, true) => {
+                            "operation completed, but the source panel failed to refresh".to_owned()
+                        }
+                        (true, false) => {
+                            "operation completed, but the destination panel failed to refresh"
+                                .to_owned()
+                        }
+                        (true, true) => unreachable!("a refresh failure left both observations"),
+                    }
+                } else {
+                    format!(
+                        "could not copy '{}' from '{}' to '{}'",
+                        entry.name().to_string_lossy(),
+                        source_name.to_string_lossy(),
+                        destination_name.to_string_lossy(),
+                    )
+                };
+                let operation_failure = match failure.into_error() {
+                    OperationError::Location { source, .. }
+                        if source.downcast_ref::<RuntimeError>().is_some() =>
+                    {
+                        let runtime_error = source
+                            .downcast::<RuntimeError>()
+                            .expect("guard checked the runtime error");
+                        OperationFailure::with_source(
+                            kind,
+                            summary,
+                            entry.id().clone(),
+                            request.destination().clone(),
+                            source_name,
+                            destination_name,
+                            entry.name().to_owned(),
+                            *runtime_error,
+                        )
+                    }
+                    error => OperationFailure::with_source(
+                        kind,
+                        summary,
+                        entry.id().clone(),
+                        request.destination().clone(),
+                        source_name,
+                        destination_name,
+                        entry.name().to_owned(),
+                        error,
+                    ),
+                };
+                let _ = sender.send(Event::OperationFailed {
+                    token,
+                    failure: operation_failure,
+                });
+                return;
+            }
+        }
+    }
+    if cancellation.is_cancelled() {
+        let _ = sender.send(Event::OperationCancelled { token });
+        return;
+    }
+    if let Some((source, destination)) = latest_refresh {
+        let _ = sender.send(Event::OperationCompleted {
+            token,
+            source: snapshot_from_refresh(source),
+            destination: snapshot_from_refresh(destination),
+            skipped,
+        });
+    }
+}
+
+async fn execute_move_file_operation<S, D>(
     request: &FileOperationRequest,
     source: &S,
     destination: &D,
@@ -154,48 +288,24 @@ async fn execute_file_operation_with_sessions<S, D>(
     for entry in request.entries() {
         let entry_id = entry.id().clone();
         let progress_sender = sender.clone();
-        let result = match request.kind() {
-            FileOperationKind::Copy => {
-                engine
-                    .copy(
-                        source,
-                        entry.id(),
-                        destination,
-                        entry.name(),
-                        request.conflict(),
-                        Confirmation::Confirmed,
-                        cancellation,
-                        move |progress| {
-                            let _ = progress_sender.send(Event::OperationProgress {
-                                token,
-                                entry: entry_id.clone(),
-                                progress,
-                            });
-                        },
-                    )
-                    .await
-            }
-            FileOperationKind::Move => {
-                engine
-                    .move_entry(
-                        source,
-                        entry.id(),
-                        destination,
-                        entry.name(),
-                        request.conflict(),
-                        Confirmation::Confirmed,
-                        cancellation,
-                        move |progress| {
-                            let _ = progress_sender.send(Event::OperationProgress {
-                                token,
-                                entry: entry_id.clone(),
-                                progress,
-                            });
-                        },
-                    )
-                    .await
-            }
-        };
+        let result = engine
+            .move_entry(
+                source,
+                entry.id(),
+                destination,
+                entry.name(),
+                request.conflict(),
+                Confirmation::Confirmed,
+                cancellation,
+                move |progress| {
+                    let _ = progress_sender.send(Event::OperationProgress {
+                        token,
+                        entry: entry_id.clone(),
+                        progress,
+                    });
+                },
+            )
+            .await;
         match result {
             Ok(CopyOutcome::Copied) => {}
             Ok(CopyOutcome::Skipped) => skipped += 1,
@@ -211,10 +321,7 @@ async fn execute_file_operation_with_sessions<S, D>(
                         kind,
                         format!(
                             "{} '{}' from '{}' to '{}'",
-                            match request.kind() {
-                                FileOperationKind::Copy => "could not copy",
-                                FileOperationKind::Move => "could not move",
-                            },
+                            "could not move",
                             entry.name().to_string_lossy(),
                             source.display_name().to_string_lossy(),
                             destination.display_name().to_string_lossy(),
@@ -271,6 +378,15 @@ async fn execute_file_operation_with_sessions<S, D>(
     }
 }
 
+fn snapshot_from_refresh(refresh: LocationRefresh) -> LocationSnapshot {
+    LocationSnapshot::new(
+        refresh.id().clone(),
+        refresh.display_name().to_owned(),
+        refresh.entries().to_vec(),
+    )
+    .expect("a runtime session refresh preserves entry identities")
+}
+
 fn operation_failure_kind(error: &OperationError) -> OperationFailureKind {
     match error {
         OperationError::Conflict | OperationError::ConfirmationRequired => {
@@ -281,6 +397,21 @@ fn operation_failure_kind(error: &OperationError) -> OperationFailureKind {
             OperationFailureKind::Unsupported
         }
         OperationError::VerificationFailed { .. } => OperationFailureKind::Verification,
+        OperationError::Location { source, .. }
+            if source.downcast_ref::<RuntimeError>().is_some_and(|error| {
+                matches!(
+                    error,
+                    RuntimeError::UnknownProvider { .. }
+                        | RuntimeError::MismatchedProviderIdentity { .. }
+                )
+            }) =>
+        {
+            runtime_failure_kind(
+                source
+                    .downcast_ref::<RuntimeError>()
+                    .expect("guard checked the runtime error"),
+            )
+        }
         OperationError::InvalidBufferSize
         | OperationError::Io { .. }
         | OperationError::Location { .. }

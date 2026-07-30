@@ -10,12 +10,14 @@ use std::{
 use aardvark_core::{
     location::{
         Capabilities, Entry, EntryId, EntryKind, EntryMetadata, EntryReader, ExistingEntryPolicy,
-        IdentityFactory, LocationId, LocationSession, Mutation, PendingWrite, SessionFuture,
+        IdentityFactory, LocationAdapter, LocationId, LocationRuntime, LocationSession, Mutation,
+        PendingWrite, ProviderId, PublishOutcome, RuntimeError, RuntimeSession, SessionFuture,
         local::LocalLocation,
     },
     operation::{
-        CancellationToken, Confirmation, ConfirmationPolicy, ConflictPolicy, CopyOutcome,
-        OperationConfig, OperationEngine, OperationError, OperationEvent,
+        CancellationToken, Confirmation, ConfirmationPolicy, ConflictPolicy, CopyRequest,
+        FileCopyFailure, FileOperation, OperationConfig, OperationEngine, OperationError,
+        OperationEvent,
     },
 };
 use tokio::io::AsyncWrite;
@@ -32,204 +34,6 @@ async fn named_entry(location: &LocalLocation, name: &str) -> Entry {
         .into_iter()
         .find(|entry| entry.name() == OsStr::new(name))
         .unwrap()
-}
-
-#[tokio::test]
-async fn large_copy_is_chunked_and_reports_monotonic_progress() {
-    let source_directory = tempfile::tempdir().unwrap();
-    let destination_directory = tempfile::tempdir().unwrap();
-    let contents = vec![0x5a; 128 * 1024 + 17];
-    fs::write(source_directory.path().join("large.bin"), &contents).unwrap();
-    let source = LocalLocation::new(source_directory.path()).unwrap();
-    let destination = LocalLocation::new(destination_directory.path()).unwrap();
-    let entry = named_entry(&source, "large.bin").await;
-    let cancellation = CancellationToken::default();
-    let mut previous = 0;
-    let mut largest_progress_step = 0;
-
-    let outcome = engine(1024, ConfirmationPolicy::Require)
-        .copy(
-            &source,
-            entry.id(),
-            &destination,
-            OsStr::new("copy.bin"),
-            ConflictPolicy::Fail,
-            Confirmation::NotConfirmed,
-            &cancellation,
-            |progress| {
-                assert!(progress.bytes_transferred > previous);
-                assert_eq!(progress.total_bytes, contents.len() as u64);
-                largest_progress_step =
-                    largest_progress_step.max(progress.bytes_transferred - previous);
-                previous = progress.bytes_transferred;
-            },
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(outcome, CopyOutcome::Copied);
-    assert_eq!(previous, contents.len() as u64);
-    assert!(largest_progress_step <= 1024);
-    assert_eq!(
-        fs::read(destination_directory.path().join("copy.bin")).unwrap(),
-        contents
-    );
-}
-
-#[tokio::test]
-async fn cancellation_removes_temporary_and_final_outputs() {
-    let source_directory = tempfile::tempdir().unwrap();
-    let destination_directory = tempfile::tempdir().unwrap();
-    fs::write(source_directory.path().join("source"), vec![1; 32 * 1024]).unwrap();
-    let source = LocalLocation::new(source_directory.path()).unwrap();
-    let destination = LocalLocation::new(destination_directory.path()).unwrap();
-    let entry = named_entry(&source, "source").await;
-    let cancellation = CancellationToken::default();
-    let callback_token = cancellation.clone();
-
-    let error = engine(512, ConfirmationPolicy::NotRequired)
-        .copy(
-            &source,
-            entry.id(),
-            &destination,
-            OsStr::new("output"),
-            ConflictPolicy::Fail,
-            Confirmation::NotConfirmed,
-            &cancellation,
-            move |_| callback_token.cancel(),
-        )
-        .await
-        .unwrap_err();
-
-    assert!(matches!(error, OperationError::Cancelled));
-    assert!(
-        fs::read_dir(destination_directory.path())
-            .unwrap()
-            .next()
-            .is_none()
-    );
-}
-
-#[tokio::test]
-async fn conflict_policies_fail_skip_and_replace_without_partial_outputs() {
-    let source_directory = tempfile::tempdir().unwrap();
-    let destination_directory = tempfile::tempdir().unwrap();
-    fs::write(source_directory.path().join("source"), b"new").unwrap();
-    fs::write(destination_directory.path().join("target"), b"old").unwrap();
-    let source = LocalLocation::new(source_directory.path()).unwrap();
-    let destination = LocalLocation::new(destination_directory.path()).unwrap();
-    let entry = named_entry(&source, "source").await;
-    let operation = engine(16, ConfirmationPolicy::NotRequired);
-    let cancellation = CancellationToken::default();
-
-    let error = operation
-        .copy(
-            &source,
-            entry.id(),
-            &destination,
-            OsStr::new("target"),
-            ConflictPolicy::Fail,
-            Confirmation::NotConfirmed,
-            &cancellation,
-            |_| {},
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(error, OperationError::Conflict));
-    assert_eq!(
-        fs::read(destination_directory.path().join("target")).unwrap(),
-        b"old"
-    );
-
-    assert_eq!(
-        operation
-            .copy(
-                &source,
-                entry.id(),
-                &destination,
-                OsStr::new("target"),
-                ConflictPolicy::Skip,
-                Confirmation::NotConfirmed,
-                &cancellation,
-                |_| {},
-            )
-            .await
-            .unwrap(),
-        CopyOutcome::Skipped
-    );
-    assert_eq!(
-        fs::read(destination_directory.path().join("target")).unwrap(),
-        b"old"
-    );
-
-    operation
-        .copy(
-            &source,
-            entry.id(),
-            &destination,
-            OsStr::new("target"),
-            ConflictPolicy::Replace,
-            Confirmation::NotConfirmed,
-            &cancellation,
-            |_| {},
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        fs::read(destination_directory.path().join("target")).unwrap(),
-        b"new"
-    );
-}
-
-#[tokio::test]
-async fn copy_replace_obeys_destructive_confirmation_policy() {
-    let source_directory = tempfile::tempdir().unwrap();
-    let destination_directory = tempfile::tempdir().unwrap();
-    fs::write(source_directory.path().join("source"), b"new").unwrap();
-    fs::write(destination_directory.path().join("target"), b"old").unwrap();
-    let source = LocalLocation::new(source_directory.path()).unwrap();
-    let destination = LocalLocation::new(destination_directory.path()).unwrap();
-    let entry = named_entry(&source, "source").await;
-    let operation = engine(16, ConfirmationPolicy::Require);
-    let cancellation = CancellationToken::default();
-
-    let error = operation
-        .copy(
-            &source,
-            entry.id(),
-            &destination,
-            OsStr::new("target"),
-            ConflictPolicy::Replace,
-            Confirmation::NotConfirmed,
-            &cancellation,
-            |_| {},
-        )
-        .await
-        .unwrap_err();
-
-    assert!(matches!(error, OperationError::ConfirmationRequired));
-    assert_eq!(
-        fs::read(destination_directory.path().join("target")).unwrap(),
-        b"old"
-    );
-
-    operation
-        .copy(
-            &source,
-            entry.id(),
-            &destination,
-            OsStr::new("target"),
-            ConflictPolicy::Replace,
-            Confirmation::Confirmed,
-            &cancellation,
-            |_| {},
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        fs::read(destination_directory.path().join("target")).unwrap(),
-        b"new"
-    );
 }
 
 #[tokio::test]
@@ -391,105 +195,134 @@ async fn metadata_mutations_stop_before_mutation_when_cancelled() {
 async fn partial_write_failure_aborts_provider_temporary_output() {
     let source_directory = tempfile::tempdir().unwrap();
     fs::write(source_directory.path().join("source"), vec![7; 4096]).unwrap();
-    let source = LocalLocation::new(source_directory.path()).unwrap();
-    let entry = named_entry(&source, "source").await;
     let destination = FakeDestination::new(Some(700), None);
 
-    let error = engine(256, ConfirmationPolicy::NotRequired)
-        .copy(
-            &source,
-            entry.id(),
-            &destination,
-            OsStr::new("output"),
-            ConflictPolicy::Fail,
-            Confirmation::NotConfirmed,
-            &CancellationToken::default(),
-            |_| {},
-        )
-        .await
-        .unwrap_err();
+    let failure =
+        copy_failure_through_file_operation(source_directory.path(), destination.clone(), 256)
+            .await;
 
-    assert!(matches!(error, OperationError::Io { .. }));
-    let state = destination.state.lock().unwrap();
-    assert!(state.aborted);
-    assert!(!state.committed);
-    assert!(state.output.is_empty());
+    assert!(matches!(failure.error(), OperationError::Io { .. }));
+    assert!(failure.destination().unwrap().entries().is_empty());
+}
+
+#[tokio::test]
+async fn transfer_and_refresh_failures_are_both_observable_through_file_operation_interface() {
+    let source_directory = tempfile::tempdir().unwrap();
+    fs::write(source_directory.path().join("source"), vec![7; 4096]).unwrap();
+    let destination =
+        FakeDestination::new(Some(700), None).with_listing_failure_after_write_failure();
+
+    let failure =
+        copy_failure_through_file_operation(source_directory.path(), destination, 256).await;
+
+    assert!(matches!(failure.error(), OperationError::Io { .. }));
+    assert!(failure.source().is_some());
+    assert!(
+        Error::source(failure.destination_refresh_error().unwrap())
+            .unwrap()
+            .to_string()
+            .contains("test-destination")
+    );
 }
 
 #[tokio::test]
 async fn inspect_failure_after_commit_removes_published_output() {
     let source_directory = tempfile::tempdir().unwrap();
     fs::write(source_directory.path().join("source"), b"verify me").unwrap();
-    let source = LocalLocation::new(source_directory.path()).unwrap();
-    let entry = named_entry(&source, "source").await;
     let destination = FakeDestination::new(None, None).with_inspect_failure();
 
-    let error = engine(32, ConfirmationPolicy::NotRequired)
-        .copy(
-            &source,
-            entry.id(),
-            &destination,
-            OsStr::new("output"),
-            ConflictPolicy::Fail,
-            Confirmation::NotConfirmed,
-            &CancellationToken::default(),
-            |_| {},
-        )
-        .await
-        .unwrap_err();
+    let failure =
+        copy_failure_through_file_operation(source_directory.path(), destination, 32).await;
 
     assert!(matches!(
-        error,
+        failure.error(),
         OperationError::Location {
             operation: "verify output",
             ..
         }
     ));
-    let state = destination.state.lock().unwrap();
-    assert!(state.committed);
-    assert!(state.deleted);
-    assert!(state.output.is_empty());
+    assert!(failure.destination().unwrap().entries().is_empty());
 }
 
 #[tokio::test]
 async fn inspect_and_committed_output_cleanup_failures_are_both_reported() {
     let source_directory = tempfile::tempdir().unwrap();
     fs::write(source_directory.path().join("source"), b"verify me").unwrap();
-    let source = LocalLocation::new(source_directory.path()).unwrap();
-    let entry = named_entry(&source, "source").await;
     let destination = FakeDestination::new(None, None)
         .with_inspect_failure()
         .with_delete_failure();
 
-    let error = engine(32, ConfirmationPolicy::NotRequired)
-        .copy(
-            &source,
-            entry.id(),
-            &destination,
-            OsStr::new("output"),
-            ConflictPolicy::Fail,
-            Confirmation::NotConfirmed,
-            &CancellationToken::default(),
-            |_| {},
-        )
-        .await
-        .unwrap_err();
+    let failure =
+        copy_failure_through_file_operation(source_directory.path(), destination, 32).await;
 
-    let OperationError::Cleanup { operation, cleanup } = error else {
+    let OperationError::Cleanup { operation, cleanup } = failure.error() else {
         panic!("inspection and cleanup failures were not preserved");
     };
     assert!(matches!(
-        *operation,
+        operation.as_ref(),
         OperationError::Location {
             operation: "verify output",
             ..
         }
     ));
-    assert_eq!(cleanup.to_string(), "injected delete failure");
-    let state = destination.state.lock().unwrap();
-    assert!(state.committed);
-    assert!(!state.deleted);
-    assert!(!state.output.is_empty());
+    assert_eq!(
+        cleanup.to_string(),
+        "provider 'test-destination' could not delete entry"
+    );
+    assert!(
+        failure
+            .destination()
+            .unwrap()
+            .entries()
+            .iter()
+            .any(|entry| entry.name() == OsStr::new("output"))
+    );
+}
+
+#[tokio::test]
+async fn verification_failure_cleans_published_output_through_file_operation_interface() {
+    let source_directory = tempfile::tempdir().unwrap();
+    fs::write(source_directory.path().join("source"), b"verify me").unwrap();
+    let destination = FakeDestination::new(None, Some(0));
+
+    let failure =
+        copy_failure_through_file_operation(source_directory.path(), destination, 32).await;
+
+    assert!(matches!(
+        failure.error(),
+        OperationError::VerificationFailed {
+            expected: 9,
+            actual: 0
+        }
+    ));
+    assert!(failure.destination().unwrap().entries().is_empty());
+}
+
+async fn copy_failure_through_file_operation(
+    source_directory: &std::path::Path,
+    destination: FakeDestination,
+    buffer_size: usize,
+) -> FileCopyFailure {
+    let runtime = LocationRuntime::new()
+        .with_adapter(destination.clone())
+        .unwrap();
+    let source = runtime.open_local(source_directory).unwrap();
+    let entry = source.list().await.unwrap().remove(0);
+    let request = CopyRequest::new(
+        entry.id().clone(),
+        destination.identity.clone(),
+        "output",
+        ConflictPolicy::Fail,
+        Confirmation::NotConfirmed,
+    );
+    FileOperation::new(
+        runtime,
+        OperationConfig::new(buffer_size, ConfirmationPolicy::NotRequired),
+    )
+    .unwrap()
+    .copy(&request, &CancellationToken::default(), |_| {})
+    .await
+    .unwrap_err()
 }
 
 #[tokio::test]
@@ -537,8 +370,10 @@ struct FakeState {
     aborted: bool,
     committed: bool,
     deleted: bool,
+    fail_listing: bool,
 }
 
+#[derive(Clone)]
 struct FakeDestination {
     identity: LocationId,
     factory: IdentityFactory,
@@ -547,6 +382,7 @@ struct FakeDestination {
     reported_len: Option<u64>,
     fail_inspect: bool,
     fail_delete: bool,
+    fail_listing_after_write_failure: bool,
 }
 
 impl FakeDestination {
@@ -561,6 +397,7 @@ impl FakeDestination {
             reported_len,
             fail_inspect: false,
             fail_delete: false,
+            fail_listing_after_write_failure: false,
         }
     }
 
@@ -571,6 +408,11 @@ impl FakeDestination {
 
     fn with_delete_failure(mut self) -> Self {
         self.fail_delete = true;
+        self
+    }
+
+    fn with_listing_failure_after_write_failure(mut self) -> Self {
+        self.fail_listing_after_write_failure = true;
         self
     }
 
@@ -604,7 +446,17 @@ impl LocationSession for FakeDestination {
     }
 
     fn list(&self) -> SessionFuture<'_, Vec<Entry>, Self::Error> {
-        Box::pin(async { Ok(Vec::new()) })
+        Box::pin(async move {
+            let state = self.state.lock().unwrap();
+            if state.fail_listing {
+                return Err(FakeError("injected listing failure"));
+            }
+            if state.output.is_empty() {
+                Ok(Vec::new())
+            } else {
+                Ok(vec![self.output_entry()])
+            }
+        })
     }
 
     fn inspect<'a>(&'a self, _entry: &'a EntryId) -> SessionFuture<'a, EntryMetadata, Self::Error> {
@@ -632,6 +484,7 @@ impl LocationSession for FakeDestination {
                 writer: FakeWriter {
                     state: self.state.clone(),
                     fail_after: self.fail_after,
+                    fail_listing_after_write_failure: self.fail_listing_after_write_failure,
                 },
                 state: self.state.clone(),
                 entry: self.output_entry(),
@@ -665,9 +518,39 @@ impl LocationSession for FakeDestination {
     }
 }
 
+impl LocationAdapter for FakeDestination {
+    fn provider(&self) -> &ProviderId {
+        self.factory.provider()
+    }
+
+    fn resolve(&self, location: &LocationId) -> Result<RuntimeSession, RuntimeError> {
+        if location != &self.identity {
+            return Err(RuntimeError::adapter(
+                self.provider().as_str(),
+                "resolve location",
+                FakeError("unknown location"),
+            ));
+        }
+        Ok(RuntimeSession::new(self.clone()))
+    }
+
+    fn open_entry(
+        &self,
+        _location: &LocationId,
+        _entry: &EntryId,
+    ) -> Result<RuntimeSession, RuntimeError> {
+        Err(RuntimeError::adapter(
+            self.provider().as_str(),
+            "open entry",
+            FakeError("not a directory"),
+        ))
+    }
+}
+
 struct FakeWriter {
     state: Arc<Mutex<FakeState>>,
     fail_after: Option<usize>,
+    fail_listing_after_write_failure: bool,
 }
 
 impl AsyncWrite for FakeWriter {
@@ -681,6 +564,9 @@ impl AsyncWrite for FakeWriter {
             .fail_after
             .is_some_and(|limit| state.staged.len() >= limit)
         {
+            if self.fail_listing_after_write_failure {
+                state.fail_listing = true;
+            }
             return Poll::Ready(Err(io::Error::other("injected write failure")));
         }
         state.staged.extend_from_slice(buffer);
@@ -713,12 +599,12 @@ impl PendingWrite for FakePendingWrite {
     fn commit(
         self: Box<Self>,
         _existing: ExistingEntryPolicy,
-    ) -> SessionFuture<'static, Entry, Self::Error> {
+    ) -> SessionFuture<'static, PublishOutcome, Self::Error> {
         Box::pin(async move {
             let mut state = self.state.lock().unwrap();
             state.output = std::mem::take(&mut state.staged);
             state.committed = true;
-            Ok(self.entry)
+            Ok(PublishOutcome::Published(self.entry))
         })
     }
 

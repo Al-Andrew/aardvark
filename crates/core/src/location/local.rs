@@ -11,7 +11,7 @@ use tokio::{fs, io::AsyncWrite};
 
 use super::{
     Capabilities, Entry, EntryId, EntryKind, EntryMetadata, EntryReader, ExistingEntryPolicy,
-    IdentityFactory, LocationId, LocationSession, PendingWrite, SessionFuture,
+    IdentityFactory, LocationId, LocationSession, PendingWrite, PublishOutcome, SessionFuture,
 };
 
 #[derive(Clone, Debug)]
@@ -278,7 +278,7 @@ impl PendingWrite for LocalPendingWrite {
     fn commit(
         mut self: Box<Self>,
         existing: ExistingEntryPolicy,
-    ) -> SessionFuture<'static, Entry, Self::Error> {
+    ) -> SessionFuture<'static, PublishOutcome, Self::Error> {
         Box::pin(async move {
             let mut file = self
                 .file
@@ -294,28 +294,52 @@ impl PendingWrite for LocalPendingWrite {
             })?;
             drop(file);
 
-            if existing == ExistingEntryPolicy::Fail
-                && fs::try_exists(&self.destination).await.map_err(|source| {
+            if existing == ExistingEntryPolicy::Fail {
+                match fs::hard_link(&self.temporary, &self.destination).await {
+                    Ok(()) => {
+                        fs::remove_file(&self.temporary).await.map_err(|source| {
+                            LocalLocationError::io(
+                                "remove published temporary output",
+                                &self.temporary,
+                                source,
+                            )
+                        })?;
+                    }
+                    Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
+                        return self.conflict_outcome().await;
+                    }
+                    Err(source) => {
+                        return Err(LocalLocationError::io(
+                            "publish temporary output",
+                            &self.destination,
+                            source,
+                        ));
+                    }
+                }
+            } else {
+                if fs::try_exists(&self.destination).await.map_err(|source| {
                     LocalLocationError::io("check destination", &self.destination, source)
-                })?
-            {
-                return Err(LocalLocationError::Conflict(self.destination.clone()));
+                })? {
+                    let conflict = self.conflict_entry().await?;
+                    if conflict.kind() != EntryKind::File {
+                        return Ok(PublishOutcome::Conflict(conflict));
+                    }
+                    if cfg!(windows) {
+                        fs::remove_file(&self.destination).await.map_err(|source| {
+                            LocalLocationError::io("replace", &self.destination, source)
+                        })?;
+                    }
+                }
+                fs::rename(&self.temporary, &self.destination)
+                    .await
+                    .map_err(|source| {
+                        LocalLocationError::io(
+                            "publish temporary output",
+                            &self.destination,
+                            source,
+                        )
+                    })?;
             }
-            if existing == ExistingEntryPolicy::Replace
-                && cfg!(windows)
-                && fs::try_exists(&self.destination).await.map_err(|source| {
-                    LocalLocationError::io("check destination", &self.destination, source)
-                })?
-            {
-                fs::remove_file(&self.destination).await.map_err(|source| {
-                    LocalLocationError::io("replace", &self.destination, source)
-                })?;
-            }
-            fs::rename(&self.temporary, &self.destination)
-                .await
-                .map_err(|source| {
-                    LocalLocationError::io("publish temporary output", &self.destination, source)
-                })?;
             let name = self
                 .destination
                 .file_name()
@@ -328,6 +352,7 @@ impl PendingWrite for LocalPendingWrite {
                     name,
                     EntryKind::File,
                 )
+                .map(PublishOutcome::Published)
                 .map_err(|_| LocalLocationError::ForeignLocation)
         })
     }
@@ -345,6 +370,33 @@ impl PendingWrite for LocalPendingWrite {
                 )),
             }
         })
+    }
+}
+
+impl LocalPendingWrite {
+    async fn conflict_outcome(&self) -> Result<PublishOutcome, LocalLocationError> {
+        self.conflict_entry().await.map(PublishOutcome::Conflict)
+    }
+
+    async fn conflict_entry(&self) -> Result<Entry, LocalLocationError> {
+        let metadata = fs::symlink_metadata(&self.destination)
+            .await
+            .map_err(|source| {
+                LocalLocationError::io("inspect destination conflict", &self.destination, source)
+            })?;
+        let name = self
+            .destination
+            .file_name()
+            .expect("child path has a name")
+            .to_owned();
+        IdentityFactory::local()
+            .entry_from_native(
+                &self.identity,
+                self.destination.as_os_str(),
+                name,
+                entry_kind(&metadata.file_type()),
+            )
+            .map_err(|_| LocalLocationError::ForeignLocation)
     }
 }
 

@@ -1,6 +1,6 @@
 use std::{
     error::Error,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fmt,
     sync::{
         Arc,
@@ -10,7 +10,10 @@ use std::{
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::location::{Entry, EntryId, EntryKind, ExistingEntryPolicy, LocationSession, Mutation};
+use crate::location::{
+    Entry, EntryId, EntryKind, ExistingEntryPolicy, LocationId, LocationRuntime, LocationSession,
+    Mutation, PublishOutcome, RuntimeSession,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConflictPolicy {
@@ -75,6 +78,282 @@ pub struct OperationEngine {
     config: OperationConfig,
 }
 
+#[derive(Clone, Debug)]
+pub struct CopyRequest {
+    entry: EntryId,
+    destination: LocationId,
+    destination_name: OsString,
+    conflict: ConflictPolicy,
+    confirmation: Confirmation,
+}
+
+impl CopyRequest {
+    pub fn new(
+        entry: EntryId,
+        destination: LocationId,
+        destination_name: impl Into<OsString>,
+        conflict: ConflictPolicy,
+        confirmation: Confirmation,
+    ) -> Self {
+        Self {
+            entry,
+            destination,
+            destination_name: destination_name.into(),
+            conflict,
+            confirmation,
+        }
+    }
+
+    pub fn entry(&self) -> &EntryId {
+        &self.entry
+    }
+
+    pub fn destination(&self) -> &LocationId {
+        &self.destination
+    }
+
+    pub fn destination_name(&self) -> &OsStr {
+        &self.destination_name
+    }
+
+    pub fn conflict(&self) -> ConflictPolicy {
+        self.conflict
+    }
+
+    pub fn confirmation(&self) -> Confirmation {
+        self.confirmation
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CopyDisposition {
+    Copied,
+    Skipped,
+}
+
+#[derive(Clone, Debug)]
+pub struct LocationRefresh {
+    id: LocationId,
+    display_name: OsString,
+    entries: Vec<Entry>,
+}
+
+impl LocationRefresh {
+    pub fn id(&self) -> &LocationId {
+        &self.id
+    }
+
+    pub fn display_name(&self) -> &OsStr {
+        &self.display_name
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FileCopyOutcome {
+    disposition: CopyDisposition,
+    source: LocationRefresh,
+    destination: LocationRefresh,
+}
+
+impl FileCopyOutcome {
+    pub fn disposition(&self) -> CopyDisposition {
+        self.disposition
+    }
+
+    pub fn source(&self) -> &LocationRefresh {
+        &self.source
+    }
+
+    pub fn destination(&self) -> &LocationRefresh {
+        &self.destination
+    }
+}
+
+#[derive(Debug)]
+pub struct FileCopyFailure {
+    operation_error: Option<OperationError>,
+    transfer_completed: bool,
+    source: Option<LocationRefresh>,
+    source_refresh_error: Option<OperationError>,
+    destination: Option<LocationRefresh>,
+    destination_refresh_error: Option<OperationError>,
+}
+
+impl FileCopyFailure {
+    pub fn error(&self) -> &OperationError {
+        self.operation_error
+            .as_ref()
+            .or(self.source_refresh_error.as_ref())
+            .or(self.destination_refresh_error.as_ref())
+            .expect("a copy failure retains at least one cause")
+    }
+
+    pub fn transfer_completed(&self) -> bool {
+        self.transfer_completed
+    }
+
+    pub fn source(&self) -> Option<&LocationRefresh> {
+        self.source.as_ref()
+    }
+
+    pub fn destination(&self) -> Option<&LocationRefresh> {
+        self.destination.as_ref()
+    }
+
+    pub fn source_refresh_error(&self) -> Option<&OperationError> {
+        self.source_refresh_error.as_ref()
+    }
+
+    pub fn destination_refresh_error(&self) -> Option<&OperationError> {
+        self.destination_refresh_error.as_ref()
+    }
+
+    pub fn into_error(mut self) -> OperationError {
+        self.operation_error
+            .take()
+            .or_else(|| self.source_refresh_error.take())
+            .or_else(|| self.destination_refresh_error.take())
+            .expect("a copy failure retains at least one cause")
+    }
+}
+
+impl fmt::Display for FileCopyFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error().fmt(formatter)
+    }
+}
+
+impl Error for FileCopyFailure {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.error())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FileOperation {
+    runtime: LocationRuntime,
+    engine: OperationEngine,
+}
+
+impl FileOperation {
+    pub fn new(runtime: LocationRuntime, config: OperationConfig) -> Result<Self, OperationError> {
+        Ok(Self {
+            runtime,
+            engine: OperationEngine::new(config)?,
+        })
+    }
+
+    pub async fn copy<F>(
+        &self,
+        request: &CopyRequest,
+        cancellation: &CancellationToken,
+        progress: F,
+    ) -> Result<FileCopyOutcome, FileCopyFailure>
+    where
+        F: FnMut(Progress),
+    {
+        let source = self
+            .runtime
+            .resolve(request.entry.location())
+            .map_err(|source| FileCopyFailure {
+                operation_error: Some(OperationError::location("resolve source location", source)),
+                transfer_completed: false,
+                source: None,
+                source_refresh_error: None,
+                destination: None,
+                destination_refresh_error: None,
+            })?;
+        let destination = self
+            .runtime
+            .resolve(&request.destination)
+            .map_err(|error| FileCopyFailure {
+                operation_error: Some(OperationError::location(
+                    "resolve destination location",
+                    error,
+                )),
+                transfer_completed: false,
+                source: None,
+                source_refresh_error: None,
+                destination: None,
+                destination_refresh_error: None,
+            })?;
+        let transfer = self
+            .engine
+            .copy(
+                &source,
+                &request.entry,
+                &destination,
+                &request.destination_name,
+                request.conflict,
+                request.confirmation,
+                cancellation,
+                progress,
+            )
+            .await;
+        let source_refresh = refresh(&source).await;
+        let destination_refresh = refresh(&destination).await;
+        match (transfer, source_refresh, destination_refresh) {
+            (Ok(outcome), Ok(source), Ok(destination)) => Ok(FileCopyOutcome {
+                disposition: match outcome {
+                    CopyOutcome::Copied => CopyDisposition::Copied,
+                    CopyOutcome::Skipped => CopyDisposition::Skipped,
+                },
+                source,
+                destination,
+            }),
+            (Err(error), source, destination) => {
+                let (source, source_refresh_error) = refresh_observation(source);
+                let (destination, destination_refresh_error) = refresh_observation(destination);
+                Err(FileCopyFailure {
+                    operation_error: Some(error),
+                    transfer_completed: false,
+                    source,
+                    source_refresh_error,
+                    destination,
+                    destination_refresh_error,
+                })
+            }
+            (Ok(_), source, destination) => {
+                let (source, source_refresh_error) = refresh_observation(source);
+                let (destination, destination_refresh_error) = refresh_observation(destination);
+                Err(FileCopyFailure {
+                    operation_error: None,
+                    transfer_completed: true,
+                    source,
+                    source_refresh_error,
+                    destination,
+                    destination_refresh_error,
+                })
+            }
+        }
+    }
+}
+
+fn refresh_observation(
+    refresh: Result<LocationRefresh, OperationError>,
+) -> (Option<LocationRefresh>, Option<OperationError>) {
+    match refresh {
+        Ok(refresh) => (Some(refresh), None),
+        Err(error) => (None, Some(error)),
+    }
+}
+
+async fn refresh(session: &RuntimeSession) -> Result<LocationRefresh, OperationError> {
+    let entries = session
+        .list()
+        .await
+        .map_err(|source| OperationError::location("refresh location", source))?;
+    Ok(LocationRefresh {
+        id: session.identity().clone(),
+        display_name: session.display_name().to_owned(),
+        entries,
+    })
+}
+
 impl OperationEngine {
     pub fn new(config: OperationConfig) -> Result<Self, OperationError> {
         if config.buffer_size == 0 {
@@ -84,7 +363,7 @@ impl OperationEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn copy<S, D, F>(
+    async fn copy<S, D, F>(
         &self,
         source: &S,
         entry: &EntryId,
@@ -340,10 +619,37 @@ impl OperationEngine {
                 };
             }
         };
-        let output = pending
-            .commit(existing_entry_policy(conflict))
+        let publish_policy = match conflict {
+            ConflictPolicy::Replace
+                if self.config.destructive_confirmation == ConfirmationPolicy::NotRequired
+                    || confirmation == Confirmation::Confirmed =>
+            {
+                ExistingEntryPolicy::Replace
+            }
+            ConflictPolicy::Fail | ConflictPolicy::Skip | ConflictPolicy::Replace => {
+                ExistingEntryPolicy::Fail
+            }
+        };
+        let publish = pending
+            .commit(publish_policy)
             .await
             .map_err(|source| OperationError::location("publish output", source))?;
+        let output = match publish {
+            PublishOutcome::Published(output) => output,
+            PublishOutcome::Conflict(existing) => {
+                return match conflict {
+                    ConflictPolicy::Fail => Err(OperationError::Conflict),
+                    ConflictPolicy::Skip => Ok(CopyOutcome::Skipped),
+                    ConflictPolicy::Replace if existing.kind() != EntryKind::File => {
+                        Err(OperationError::Conflict)
+                    }
+                    ConflictPolicy::Replace => {
+                        self.require_confirmation(confirmation)?;
+                        unreachable!("confirmed replacement publishes through the replace policy")
+                    }
+                };
+            }
+        };
         let output_metadata = match destination.inspect(output.id()).await {
             Ok(metadata) => metadata,
             Err(source) => {

@@ -26,6 +26,12 @@ pub enum ExistingEntryPolicy {
     Replace,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PublishOutcome {
+    Published(Entry),
+    Conflict(Entry),
+}
+
 pub trait PendingWrite: Send {
     type Error: Error + Send + Sync + 'static;
 
@@ -33,7 +39,7 @@ pub trait PendingWrite: Send {
     fn commit(
         self: Box<Self>,
         existing: ExistingEntryPolicy,
-    ) -> SessionFuture<'static, Entry, Self::Error>;
+    ) -> SessionFuture<'static, PublishOutcome, Self::Error>;
     fn abort(self: Box<Self>) -> SessionFuture<'static, (), Self::Error>;
 }
 
