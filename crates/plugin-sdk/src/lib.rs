@@ -477,3 +477,880 @@ pub mod wire {
         Ok(u32::from_le_bytes(bytes))
     }
 }
+
+/// Typed contracts for the built-in native-plugin operations.
+///
+/// This module is the translation seam beside the raw [`Request`] and
+/// [`wire`] interfaces. It owns ABI v0 operation numbers, positional fields,
+/// payload versions, native-path encoding, and validation. The resulting Rust
+/// values never cross the C ABI.
+pub mod typed {
+    use std::{
+        fmt,
+        path::{Path, PathBuf},
+    };
+
+    use aardvark_plugin_api::{OperationKind, Status};
+    use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+    use super::{PluginError, Request as RawRequest, wire};
+
+    /// Largest built-in interface payload accepted by the typed seam.
+    pub const MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub enum Request {
+        Location(LocationRequest),
+        Archive(ArchiveRequest),
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub enum ArchiveRequest {
+        Browse {
+            archive: PathBuf,
+        },
+        Extract {
+            archive: PathBuf,
+            destination: PathBuf,
+        },
+        Create {
+            source: PathBuf,
+            archive: PathBuf,
+        },
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub enum LocationRequest {
+        Connect {
+            connection: LocationConnection,
+        },
+        Browse {
+            connection: LocationConnection,
+            path: String,
+        },
+        Download {
+            connection: LocationConnection,
+            remote: String,
+            local: PathBuf,
+        },
+        Upload {
+            connection: LocationConnection,
+            local: PathBuf,
+            remote: String,
+        },
+        Rename {
+            connection: LocationConnection,
+            from: String,
+            to: String,
+        },
+        Delete {
+            connection: LocationConnection,
+            path: String,
+            kind: DeleteKind,
+        },
+    }
+
+    #[derive(Clone, Eq, PartialEq)]
+    pub struct LocationConnection {
+        pub host: String,
+        pub port: u16,
+        pub security: Security,
+        pub mode: DataMode,
+        pub username: Credential,
+        pub password: Credential,
+        pub additional_trust_root: Vec<u8>,
+    }
+
+    /// A credential string whose allocation is cleared before release.
+    #[derive(Clone, Default, Eq, PartialEq)]
+    pub struct Credential(Zeroizing<String>);
+
+    impl Credential {
+        pub fn as_str(&self) -> &str {
+            self.0.as_str()
+        }
+    }
+
+    impl From<String> for Credential {
+        fn from(value: String) -> Self {
+            Self(Zeroizing::new(value))
+        }
+    }
+
+    impl From<&str> for Credential {
+        fn from(value: &str) -> Self {
+            Self::from(value.to_owned())
+        }
+    }
+
+    impl AsRef<str> for Credential {
+        fn as_ref(&self) -> &str {
+            self.as_str()
+        }
+    }
+
+    impl Zeroize for Credential {
+        fn zeroize(&mut self) {
+            self.0.zeroize();
+        }
+    }
+
+    impl ZeroizeOnDrop for Credential {}
+
+    impl fmt::Debug for Credential {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("<redacted>")
+        }
+    }
+
+    impl fmt::Debug for LocationConnection {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter
+                .debug_struct("LocationConnection")
+                .field("host", &self.host)
+                .field("port", &self.port)
+                .field("security", &self.security)
+                .field("mode", &self.mode)
+                .field("username", &"<redacted>")
+                .field("password", &"<redacted>")
+                .field("additional_trust_root", &self.additional_trust_root)
+                .finish()
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum Security {
+        Plain,
+        ExplicitTls,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum DataMode {
+        Passive,
+        Active,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum DeleteKind {
+        File,
+        Directory,
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub enum OperationResult {
+        Location(LocationResult),
+        Archive(ArchiveResult),
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub enum LocationResult {
+        Connected { display_name: String },
+        Browse { entries: Vec<String> },
+        Completed,
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub enum ArchiveResult {
+        Browse { entries: Vec<ArchiveEntry> },
+        Completed,
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct ArchiveEntry {
+        pub path: PathBuf,
+        pub kind: ArchiveEntryKind,
+        pub size: u64,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum ArchiveEntryKind {
+        File,
+        Directory,
+    }
+
+    impl Request {
+        pub fn to_raw(&self) -> Result<RawRequest, PluginError> {
+            preflight_request(self)?;
+            let (kind, mut fields) = match self {
+                Self::Location(request) => encode_location_request(request)?,
+                Self::Archive(ArchiveRequest::Browse { archive }) => (
+                    OperationKind::ARCHIVE_BROWSE,
+                    vec![encode_native_path(archive)?],
+                ),
+                Self::Archive(ArchiveRequest::Extract {
+                    archive,
+                    destination,
+                }) => (
+                    OperationKind::ARCHIVE_EXTRACT,
+                    vec![
+                        encode_native_path(archive)?,
+                        encode_native_path(destination)?,
+                    ],
+                ),
+                Self::Archive(ArchiveRequest::Create { source, archive }) => (
+                    OperationKind::ARCHIVE_CREATE,
+                    vec![encode_native_path(source)?, encode_native_path(archive)?],
+                ),
+            };
+            let field_refs = fields.iter().map(Vec::as_slice).collect::<Vec<_>>();
+            let encoded = wire::encode(&field_refs);
+            drop(field_refs);
+            // The location fields can contain a password. Keep only the raw
+            // payload returned to the caller; scrub translation temporaries.
+            for field in &mut fields {
+                field.fill(0);
+            }
+            let mut payload = Zeroizing::new(encoded?);
+            enforce_payload_limit(payload.len())?;
+            Ok(RawRequest {
+                kind,
+                payload_version: 0,
+                payload: std::mem::take(&mut *payload),
+            })
+        }
+
+        pub fn from_raw(mut raw: RawRequest) -> Result<Self, PluginError> {
+            let result = (|| {
+                if !is_supported_operation(raw.kind) {
+                    return Err(PluginError::new(
+                        Status::UNSUPPORTED,
+                        "unsupported native-plugin operation",
+                    ));
+                }
+                if raw.payload_version != 0 {
+                    return Err(PluginError::new(
+                        Status::UNSUPPORTED,
+                        "unsupported native-plugin payload version",
+                    ));
+                }
+                enforce_payload_limit(raw.payload.len())?;
+                let fields = wire::decode(&raw.payload)?;
+                if raw.kind == OperationKind::ARCHIVE_BROWSE {
+                    require_fields(&fields, 1, "archive browse")?;
+                    Ok(Self::Archive(ArchiveRequest::Browse {
+                        archive: decode_native_path(fields[0])?,
+                    }))
+                } else if raw.kind == OperationKind::ARCHIVE_EXTRACT {
+                    require_fields(&fields, 2, "archive extract")?;
+                    Ok(Self::Archive(ArchiveRequest::Extract {
+                        archive: decode_native_path(fields[0])?,
+                        destination: decode_native_path(fields[1])?,
+                    }))
+                } else if raw.kind == OperationKind::ARCHIVE_CREATE {
+                    require_fields(&fields, 2, "archive create")?;
+                    Ok(Self::Archive(ArchiveRequest::Create {
+                        source: decode_native_path(fields[0])?,
+                        archive: decode_native_path(fields[1])?,
+                    }))
+                } else if matches!(
+                    raw.kind,
+                    OperationKind::LOCATION_CONNECT
+                        | OperationKind::LOCATION_BROWSE
+                        | OperationKind::LOCATION_DOWNLOAD
+                        | OperationKind::LOCATION_UPLOAD
+                        | OperationKind::LOCATION_RENAME
+                        | OperationKind::LOCATION_DELETE
+                ) {
+                    decode_location_request(raw.kind, &fields).map(Self::Location)
+                } else {
+                    unreachable!("operation kind was validated before payload decoding")
+                }
+            })();
+            // Raw location payloads can contain credentials. Scrub the owned
+            // ABI copy after translating it, on both success and failure.
+            raw.payload.fill(0);
+            result
+        }
+    }
+
+    impl OperationResult {
+        pub fn to_raw(&self) -> Result<Vec<u8>, PluginError> {
+            preflight_result(self)?;
+            let payload = match self {
+                Self::Location(LocationResult::Connected { display_name }) => {
+                    wire::encode(&[display_name.as_bytes()])?
+                }
+                Self::Location(LocationResult::Browse { entries }) => {
+                    let fields = entries.iter().map(String::as_bytes).collect::<Vec<_>>();
+                    wire::encode(&fields)?
+                }
+                Self::Location(LocationResult::Completed) => wire::encode(&[])?,
+                Self::Archive(ArchiveResult::Browse { entries }) => {
+                    encode_archive_entries(entries)?
+                }
+                Self::Archive(ArchiveResult::Completed) => Vec::new(),
+            };
+            enforce_payload_limit(payload.len())?;
+            Ok(payload)
+        }
+
+        pub fn from_raw(request: &Request, payload: Vec<u8>) -> Result<Self, PluginError> {
+            enforce_payload_limit(payload.len())?;
+            match request {
+                Request::Location(LocationRequest::Connect { .. }) => {
+                    let fields = wire::decode(&payload)?;
+                    require_fields(&fields, 1, "location connect result")?;
+                    Ok(Self::Location(LocationResult::Connected {
+                        display_name: utf8(fields[0], "location display name")?,
+                    }))
+                }
+                Request::Location(LocationRequest::Browse { .. }) => {
+                    let fields = wire::decode(&payload)?;
+                    let entries = fields
+                        .into_iter()
+                        .map(|field| utf8(field, "location browse entry"))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(Self::Location(LocationResult::Browse { entries }))
+                }
+                Request::Location(
+                    LocationRequest::Download { .. }
+                    | LocationRequest::Upload { .. }
+                    | LocationRequest::Rename { .. }
+                    | LocationRequest::Delete { .. },
+                ) => {
+                    let fields = wire::decode(&payload)?;
+                    require_fields(&fields, 0, "location completion result")?;
+                    Ok(Self::Location(LocationResult::Completed))
+                }
+                Request::Archive(ArchiveRequest::Browse { .. }) => decode_archive_entries(&payload)
+                    .map(|entries| Self::Archive(ArchiveResult::Browse { entries })),
+                Request::Archive(
+                    ArchiveRequest::Extract { .. } | ArchiveRequest::Create { .. },
+                ) => {
+                    if !payload.is_empty() {
+                        return Err(PluginError::invalid(
+                            "archive completion result must be empty",
+                        ));
+                    }
+                    Ok(Self::Archive(ArchiveResult::Completed))
+                }
+            }
+        }
+    }
+
+    fn encode_archive_entries(entries: &[ArchiveEntry]) -> Result<Vec<u8>, PluginError> {
+        let mut owned = Vec::with_capacity(entries.len().saturating_mul(3));
+        for entry in entries {
+            owned.push(encode_native_path(&entry.path)?);
+            owned.push(vec![match entry.kind {
+                ArchiveEntryKind::File => 0,
+                ArchiveEntryKind::Directory => 1,
+            }]);
+            owned.push(entry.size.to_le_bytes().to_vec());
+        }
+        let fields = owned.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        wire::encode(&fields)
+    }
+
+    fn preflight_request(request: &Request) -> Result<(), PluginError> {
+        let mut size = PayloadSize::new();
+        match request {
+            Request::Location(request) => {
+                let connection = match request {
+                    LocationRequest::Connect { connection }
+                    | LocationRequest::Browse { connection, .. }
+                    | LocationRequest::Download { connection, .. }
+                    | LocationRequest::Upload { connection, .. }
+                    | LocationRequest::Rename { connection, .. }
+                    | LocationRequest::Delete { connection, .. } => connection,
+                };
+                size.add_connection(connection)?;
+                match request {
+                    LocationRequest::Connect { .. } => {}
+                    LocationRequest::Browse { path, .. } => {
+                        validate_command(path, "browse path")?;
+                        size.add(path.len())?;
+                    }
+                    LocationRequest::Download { remote, local, .. } => {
+                        validate_command(remote, "remote path")?;
+                        size.add(remote.len())?;
+                        size.add(native_path_len(local)?)?;
+                    }
+                    LocationRequest::Upload { local, remote, .. } => {
+                        size.add(native_path_len(local)?)?;
+                        validate_command(remote, "remote path")?;
+                        size.add(remote.len())?;
+                    }
+                    LocationRequest::Rename { from, to, .. } => {
+                        validate_command(from, "source path")?;
+                        size.add(from.len())?;
+                        validate_command(to, "destination path")?;
+                        size.add(to.len())?;
+                    }
+                    LocationRequest::Delete { path, kind, .. } => {
+                        validate_command(path, "delete path")?;
+                        size.add(path.len())?;
+                        size.add(match kind {
+                            DeleteKind::File => b"file".len(),
+                            DeleteKind::Directory => b"directory".len(),
+                        })?;
+                    }
+                }
+            }
+            Request::Archive(ArchiveRequest::Browse { archive }) => {
+                size.add(native_path_len(archive)?)?;
+            }
+            Request::Archive(ArchiveRequest::Extract {
+                archive,
+                destination,
+            }) => {
+                size.add(native_path_len(archive)?)?;
+                size.add(native_path_len(destination)?)?;
+            }
+            Request::Archive(ArchiveRequest::Create { source, archive }) => {
+                size.add(native_path_len(source)?)?;
+                size.add(native_path_len(archive)?)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn preflight_result(result: &OperationResult) -> Result<(), PluginError> {
+        match result {
+            OperationResult::Location(LocationResult::Connected { display_name }) => {
+                let mut size = PayloadSize::new();
+                size.add(display_name.len())
+            }
+            OperationResult::Location(LocationResult::Browse { entries }) => {
+                let mut size = PayloadSize::new();
+                for entry in entries {
+                    size.add(entry.len())?;
+                }
+                Ok(())
+            }
+            OperationResult::Location(LocationResult::Completed) => PayloadSize::new().finish(),
+            OperationResult::Archive(ArchiveResult::Browse { entries }) => {
+                let mut size = PayloadSize::new();
+                for entry in entries {
+                    size.add(native_path_len(&entry.path)?)?;
+                    size.add(1)?;
+                    size.add(8)?;
+                }
+                Ok(())
+            }
+            OperationResult::Archive(ArchiveResult::Completed) => Ok(()),
+        }
+    }
+
+    struct PayloadSize {
+        bytes: usize,
+    }
+
+    impl PayloadSize {
+        fn new() -> Self {
+            Self { bytes: 4 }
+        }
+
+        fn add(&mut self, field_len: usize) -> Result<(), PluginError> {
+            self.bytes = self
+                .bytes
+                .checked_add(4)
+                .and_then(|bytes| bytes.checked_add(field_len))
+                .ok_or_else(payload_too_large)?;
+            self.finish()
+        }
+
+        fn add_connection(&mut self, connection: &LocationConnection) -> Result<(), PluginError> {
+            if connection.host.is_empty() {
+                return Err(PluginError::invalid("host is empty"));
+            }
+            validate_command(&connection.host, "host")?;
+            validate_command(connection.username.as_str(), "username")?;
+            validate_command(connection.password.as_str(), "password")?;
+            self.add(connection.host.len())?;
+            self.add(connection.port.to_string().len())?;
+            self.add(match connection.security {
+                Security::Plain => b"ftp".len(),
+                Security::ExplicitTls => b"ftps".len(),
+            })?;
+            self.add(match connection.mode {
+                DataMode::Passive => b"passive".len(),
+                DataMode::Active => b"active".len(),
+            })?;
+            self.add(connection.username.as_str().len())?;
+            self.add(connection.password.as_str().len())?;
+            self.add(connection.additional_trust_root.len())
+        }
+
+        fn finish(&self) -> Result<(), PluginError> {
+            enforce_payload_limit(self.bytes)
+        }
+    }
+
+    fn payload_too_large() -> PluginError {
+        PluginError::new(
+            Status::RESOURCE_LIMIT,
+            "native-plugin payload exceeds 16 MiB limit",
+        )
+    }
+
+    fn decode_archive_entries(payload: &[u8]) -> Result<Vec<ArchiveEntry>, PluginError> {
+        let fields = wire::decode(payload)?;
+        if !fields.len().is_multiple_of(3) {
+            return Err(PluginError::invalid(
+                "archive browse result fields must form entry triples",
+            ));
+        }
+        fields
+            .chunks_exact(3)
+            .map(|entry| {
+                let kind = match entry[1] {
+                    [0] => ArchiveEntryKind::File,
+                    [1] => ArchiveEntryKind::Directory,
+                    _ => {
+                        return Err(PluginError::invalid("archive entry kind must be 0 or 1"));
+                    }
+                };
+                let size = u64::from_le_bytes(
+                    entry[2]
+                        .try_into()
+                        .map_err(|_| PluginError::invalid("archive entry size must be 8 bytes"))?,
+                );
+                Ok(ArchiveEntry {
+                    path: decode_native_path(entry[0])?,
+                    kind,
+                    size,
+                })
+            })
+            .collect()
+    }
+
+    fn encode_location_request(
+        request: &LocationRequest,
+    ) -> Result<(OperationKind, Vec<Vec<u8>>), PluginError> {
+        let (kind, connection, trailing) = match request {
+            LocationRequest::Connect { connection } => {
+                (OperationKind::LOCATION_CONNECT, connection, Vec::new())
+            }
+            LocationRequest::Browse { connection, path } => (
+                OperationKind::LOCATION_BROWSE,
+                connection,
+                vec![remote_bytes(path, "browse path")?],
+            ),
+            LocationRequest::Download {
+                connection,
+                remote,
+                local,
+            } => (
+                OperationKind::LOCATION_DOWNLOAD,
+                connection,
+                vec![
+                    remote_bytes(remote, "remote path")?,
+                    encode_native_path(local)?,
+                ],
+            ),
+            LocationRequest::Upload {
+                connection,
+                local,
+                remote,
+            } => (
+                OperationKind::LOCATION_UPLOAD,
+                connection,
+                vec![
+                    encode_native_path(local)?,
+                    remote_bytes(remote, "remote path")?,
+                ],
+            ),
+            LocationRequest::Rename {
+                connection,
+                from,
+                to,
+            } => (
+                OperationKind::LOCATION_RENAME,
+                connection,
+                vec![
+                    remote_bytes(from, "source path")?,
+                    remote_bytes(to, "destination path")?,
+                ],
+            ),
+            LocationRequest::Delete {
+                connection,
+                path,
+                kind,
+            } => (
+                OperationKind::LOCATION_DELETE,
+                connection,
+                vec![
+                    remote_bytes(path, "delete path")?,
+                    match kind {
+                        DeleteKind::File => b"file".to_vec(),
+                        DeleteKind::Directory => b"directory".to_vec(),
+                    },
+                ],
+            ),
+        };
+        let mut fields = encode_connection(connection)?;
+        fields.extend(trailing);
+        Ok((kind, fields))
+    }
+
+    fn encode_connection(connection: &LocationConnection) -> Result<Vec<Vec<u8>>, PluginError> {
+        if connection.host.is_empty() {
+            return Err(PluginError::invalid("host is empty"));
+        }
+        let host = command_bytes(&connection.host, "host")?;
+        validate_command(connection.username.as_str(), "username")?;
+        validate_command(connection.password.as_str(), "password")?;
+        let username = connection.username.as_str().as_bytes().to_vec();
+        let password = connection.password.as_str().as_bytes().to_vec();
+        Ok(vec![
+            host,
+            connection.port.to_string().into_bytes(),
+            match connection.security {
+                Security::Plain => b"ftp".to_vec(),
+                Security::ExplicitTls => b"ftps".to_vec(),
+            },
+            match connection.mode {
+                DataMode::Passive => b"passive".to_vec(),
+                DataMode::Active => b"active".to_vec(),
+            },
+            username,
+            password,
+            connection.additional_trust_root.clone(),
+        ])
+    }
+
+    fn decode_location_request(
+        kind: OperationKind,
+        fields: &[&[u8]],
+    ) -> Result<LocationRequest, PluginError> {
+        let expected = if kind == OperationKind::LOCATION_CONNECT {
+            7
+        } else if kind == OperationKind::LOCATION_BROWSE {
+            8
+        } else {
+            9
+        };
+        require_fields(fields, expected, "location request")?;
+        let connection = decode_connection(fields)?;
+        if kind == OperationKind::LOCATION_CONNECT {
+            Ok(LocationRequest::Connect { connection })
+        } else if kind == OperationKind::LOCATION_BROWSE {
+            Ok(LocationRequest::Browse {
+                connection,
+                path: remote_string(fields[7], "browse path")?,
+            })
+        } else if kind == OperationKind::LOCATION_DOWNLOAD {
+            Ok(LocationRequest::Download {
+                connection,
+                remote: remote_string(fields[7], "remote path")?,
+                local: decode_native_path(fields[8])?,
+            })
+        } else if kind == OperationKind::LOCATION_UPLOAD {
+            Ok(LocationRequest::Upload {
+                connection,
+                local: decode_native_path(fields[7])?,
+                remote: remote_string(fields[8], "remote path")?,
+            })
+        } else if kind == OperationKind::LOCATION_RENAME {
+            Ok(LocationRequest::Rename {
+                connection,
+                from: remote_string(fields[7], "source path")?,
+                to: remote_string(fields[8], "destination path")?,
+            })
+        } else {
+            let kind = match fields[8] {
+                b"file" => DeleteKind::File,
+                b"directory" => DeleteKind::Directory,
+                _ => {
+                    return Err(PluginError::invalid(
+                        "delete kind must be file or directory",
+                    ));
+                }
+            };
+            Ok(LocationRequest::Delete {
+                connection,
+                path: remote_string(fields[7], "delete path")?,
+                kind,
+            })
+        }
+    }
+
+    fn decode_connection(fields: &[&[u8]]) -> Result<LocationConnection, PluginError> {
+        let host = command_string(fields[0], "host")?;
+        if host.is_empty() {
+            return Err(PluginError::invalid("host is empty"));
+        }
+        let port = utf8(fields[1], "port")?
+            .parse()
+            .map_err(|_| PluginError::invalid("invalid port"))?;
+        let security = match fields[2] {
+            b"ftp" => Security::Plain,
+            b"ftps" => Security::ExplicitTls,
+            _ => return Err(PluginError::invalid("scheme must be ftp or ftps")),
+        };
+        let mode = match fields[3] {
+            b"passive" => DataMode::Passive,
+            b"active" => DataMode::Active,
+            _ => return Err(PluginError::invalid("data mode must be passive or active")),
+        };
+        Ok(LocationConnection {
+            host,
+            port,
+            security,
+            mode,
+            username: credential(fields[4], "username")?,
+            password: credential(fields[5], "password")?,
+            additional_trust_root: fields[6].to_vec(),
+        })
+    }
+
+    fn utf8(bytes: &[u8], name: &str) -> Result<String, PluginError> {
+        std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| PluginError::invalid(format!("{name} is not UTF-8")))
+    }
+
+    fn command_bytes(value: &str, name: &str) -> Result<Vec<u8>, PluginError> {
+        validate_command(value, name)?;
+        Ok(value.as_bytes().to_vec())
+    }
+
+    fn command_string(bytes: &[u8], name: &str) -> Result<String, PluginError> {
+        let value = utf8(bytes, name)?;
+        validate_command(&value, name)?;
+        Ok(value)
+    }
+
+    fn credential(bytes: &[u8], name: &str) -> Result<Credential, PluginError> {
+        let value = std::str::from_utf8(bytes)
+            .map_err(|_| PluginError::invalid(format!("{name} is not UTF-8")))?;
+        validate_command(value, name)?;
+        Ok(value.into())
+    }
+
+    fn remote_bytes(value: &str, name: &str) -> Result<Vec<u8>, PluginError> {
+        command_bytes(value, name)
+    }
+
+    fn remote_string(bytes: &[u8], name: &str) -> Result<String, PluginError> {
+        command_string(bytes, name)
+    }
+
+    fn validate_command(value: &str, name: &str) -> Result<(), PluginError> {
+        if value
+            .as_bytes()
+            .iter()
+            .any(|byte| matches!(byte, 0 | b'\r' | b'\n'))
+        {
+            Err(PluginError::invalid(format!(
+                "{name} contains an FTP command delimiter"
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn require_fields(
+        fields: &[&[u8]],
+        expected: usize,
+        operation: &str,
+    ) -> Result<(), PluginError> {
+        if fields.len() == expected {
+            Ok(())
+        } else {
+            Err(PluginError::invalid(format!(
+                "{operation} payload requires {expected} fields"
+            )))
+        }
+    }
+
+    fn is_supported_operation(kind: OperationKind) -> bool {
+        matches!(
+            kind,
+            OperationKind::ARCHIVE_BROWSE
+                | OperationKind::ARCHIVE_EXTRACT
+                | OperationKind::ARCHIVE_CREATE
+                | OperationKind::LOCATION_CONNECT
+                | OperationKind::LOCATION_BROWSE
+                | OperationKind::LOCATION_DOWNLOAD
+                | OperationKind::LOCATION_UPLOAD
+                | OperationKind::LOCATION_RENAME
+                | OperationKind::LOCATION_DELETE
+        )
+    }
+
+    fn enforce_payload_limit(len: usize) -> Result<(), PluginError> {
+        if len <= MAX_PAYLOAD_BYTES {
+            Ok(())
+        } else {
+            Err(payload_too_large())
+        }
+    }
+
+    #[cfg(unix)]
+    fn native_path_len(path: &Path) -> Result<usize, PluginError> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.contains(&0) {
+            return Err(PluginError::invalid("native path contains NUL"));
+        }
+        Ok(bytes.len())
+    }
+
+    #[cfg(unix)]
+    fn encode_native_path(path: &Path) -> Result<Vec<u8>, PluginError> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.contains(&0) {
+            return Err(PluginError::invalid("native path contains NUL"));
+        }
+        Ok(bytes.to_vec())
+    }
+
+    #[cfg(unix)]
+    fn decode_native_path(bytes: &[u8]) -> Result<PathBuf, PluginError> {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+        if bytes.contains(&0) {
+            return Err(PluginError::invalid("native path contains NUL"));
+        }
+        Ok(PathBuf::from(OsString::from_vec(bytes.to_vec())))
+    }
+
+    #[cfg(windows)]
+    fn native_path_len(path: &Path) -> Result<usize, PluginError> {
+        use std::os::windows::ffi::OsStrExt;
+
+        let mut units = 0usize;
+        for unit in path.as_os_str().encode_wide() {
+            if unit == 0 {
+                return Err(PluginError::invalid("native path contains NUL"));
+            }
+            units = units.checked_add(1).ok_or_else(payload_too_large)?;
+        }
+        units.checked_mul(2).ok_or_else(payload_too_large)
+    }
+
+    #[cfg(windows)]
+    fn encode_native_path(path: &Path) -> Result<Vec<u8>, PluginError> {
+        use std::os::windows::ffi::OsStrExt;
+
+        let wide = path.as_os_str().encode_wide().collect::<Vec<_>>();
+        if wide.contains(&0) {
+            return Err(PluginError::invalid("native path contains NUL"));
+        }
+        Ok(wide.into_iter().flat_map(u16::to_le_bytes).collect())
+    }
+
+    #[cfg(windows)]
+    fn decode_native_path(bytes: &[u8]) -> Result<PathBuf, PluginError> {
+        use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+
+        if !bytes.len().is_multiple_of(2) {
+            return Err(PluginError::invalid(
+                "native Windows path has odd byte length",
+            ));
+        }
+        let wide = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect::<Vec<_>>();
+        if wide.contains(&0) {
+            return Err(PluginError::invalid("native path contains NUL"));
+        }
+        Ok(PathBuf::from(OsString::from_wide(&wide)))
+    }
+}

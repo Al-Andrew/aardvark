@@ -54,7 +54,6 @@ dependencies = [
  "tokio",
  "unftp-sbe-fs",
  "webpki-roots",
- "zeroize",
 ]
 
 [[package]]
@@ -77,6 +76,7 @@ name = "aardvark-plugin-sdk"
 version = "0.1.0"
 dependencies = [
  "aardvark-plugin-api",
+ "zeroize",
 ]
 
 [[package]]

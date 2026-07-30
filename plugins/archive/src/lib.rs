@@ -13,9 +13,13 @@ use std::{
     sync::OnceLock,
 };
 
-use aardvark_plugin_api::{HostApi, OperationKind, PluginApi, ProgressUnit, Status, capability};
+use aardvark_plugin_api::{HostApi, PluginApi, ProgressUnit, Status, capability};
 use aardvark_plugin_sdk::{
-    AbiAdapter, CancellationToken, Plugin, PluginError, Reporter, Request, wire,
+    AbiAdapter, CancellationToken, Plugin, PluginError, Reporter, Request,
+    typed::{
+        self, ArchiveEntry as TypedArchiveEntry, ArchiveEntryKind, ArchiveRequest, ArchiveResult,
+        OperationResult,
+    },
 };
 use cap_primitives::fs::FollowSymlinks;
 use cap_std::{
@@ -1130,12 +1134,6 @@ pub fn encode_native_path(path: &Path) -> Vec<u8> {
     path.as_os_str().as_bytes().to_vec()
 }
 
-#[cfg(unix)]
-fn decode_native_path(bytes: &[u8]) -> Result<PathBuf, PluginError> {
-    use std::os::unix::ffi::OsStringExt;
-    Ok(PathBuf::from(OsString::from_vec(bytes.to_vec())))
-}
-
 #[cfg(windows)]
 pub fn encode_native_path(path: &Path) -> Vec<u8> {
     use std::os::windows::ffi::OsStrExt;
@@ -1143,19 +1141,6 @@ pub fn encode_native_path(path: &Path) -> Vec<u8> {
         .encode_wide()
         .flat_map(u16::to_le_bytes)
         .collect()
-}
-
-#[cfg(windows)]
-fn decode_native_path(bytes: &[u8]) -> Result<PathBuf, PluginError> {
-    use std::os::windows::ffi::OsStringExt;
-    if !bytes.len().is_multiple_of(2) {
-        return Err(PluginError::invalid("native Windows path has odd length"));
-    }
-    let wide = bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-        .collect::<Vec<_>>();
-    Ok(PathBuf::from(OsString::from_wide(&wide)))
 }
 
 #[derive(Default)]
@@ -1170,69 +1155,55 @@ impl Plugin for ArchivePlugin {
         cancellation: CancellationToken,
         reporter: Reporter,
     ) -> Result<Vec<u8>, PluginError> {
-        if request.payload_version != 0 {
-            return Err(PluginError::new(
-                Status::UNSUPPORTED,
-                "unsupported archive request payload version",
-            ));
-        }
-        let fields = wire::decode(&request.payload)?;
-        let result = if request.kind == OperationKind::ARCHIVE_BROWSE {
-            require_fields(&fields, 1)?;
-            let archive = decode_native_path(fields[0])?;
-            self.service
-                .browse(&archive, &cancellation)
-                .and_then(|entries| {
-                    encode_entries(&entries).map_err(|error| {
-                        ArchiveError::Corrupt(format!("cannot encode browse result: {error}"))
-                    })
+        let request = typed::Request::from_raw(request)?;
+        let result = match request {
+            typed::Request::Archive(ArchiveRequest::Browse { archive }) => {
+                let entries = self
+                    .service
+                    .browse(&archive, &cancellation)
+                    .map_err(plugin_error)?;
+                OperationResult::Archive(ArchiveResult::Browse {
+                    entries: entries
+                        .into_iter()
+                        .map(|entry| TypedArchiveEntry {
+                            path: entry.path,
+                            kind: match entry.kind {
+                                EntryKind::File => ArchiveEntryKind::File,
+                                EntryKind::Directory => ArchiveEntryKind::Directory,
+                            },
+                            size: entry.size,
+                        })
+                        .collect(),
                 })
-        } else if request.kind == OperationKind::ARCHIVE_EXTRACT {
-            require_fields(&fields, 2)?;
-            let archive = decode_native_path(fields[0])?;
-            let destination = decode_native_path(fields[1])?;
-            self.service
-                .extract(&archive, &destination, &cancellation, &reporter)
-                .map(|()| Vec::new())
-        } else if request.kind == OperationKind::ARCHIVE_CREATE {
-            require_fields(&fields, 2)?;
-            let source = decode_native_path(fields[0])?;
-            let archive = decode_native_path(fields[1])?;
-            self.service
-                .create(&source, &archive, &cancellation, &reporter)
-                .map(|()| Vec::new())
-        } else {
-            return Err(PluginError::new(
-                Status::UNSUPPORTED,
-                "unsupported archive operation",
-            ));
+            }
+            typed::Request::Archive(ArchiveRequest::Extract {
+                archive,
+                destination,
+            }) => {
+                self.service
+                    .extract(&archive, &destination, &cancellation, &reporter)
+                    .map_err(plugin_error)?;
+                OperationResult::Archive(ArchiveResult::Completed)
+            }
+            typed::Request::Archive(ArchiveRequest::Create { source, archive }) => {
+                self.service
+                    .create(&source, &archive, &cancellation, &reporter)
+                    .map_err(plugin_error)?;
+                OperationResult::Archive(ArchiveResult::Completed)
+            }
+            typed::Request::Location(_) => {
+                return Err(PluginError::new(
+                    Status::UNSUPPORTED,
+                    "unsupported archive operation",
+                ));
+            }
         };
-        result.map_err(|error| PluginError::new(error.status(), error.to_string()))
+        result.to_raw()
     }
 }
 
-fn require_fields(fields: &[&[u8]], expected: usize) -> Result<(), PluginError> {
-    if fields.len() == expected {
-        Ok(())
-    } else {
-        Err(PluginError::invalid(format!(
-            "archive request requires {expected} fields"
-        )))
-    }
-}
-
-fn encode_entries(entries: &[ArchiveEntry]) -> Result<Vec<u8>, PluginError> {
-    let mut owned = Vec::with_capacity(entries.len() * 3);
-    for entry in entries {
-        owned.push(encode_native_path(&entry.path));
-        owned.push(vec![match entry.kind {
-            EntryKind::File => 0,
-            EntryKind::Directory => 1,
-        }]);
-        owned.push(entry.size.to_le_bytes().to_vec());
-    }
-    let fields = owned.iter().map(Vec::as_slice).collect::<Vec<_>>();
-    wire::encode(&fields)
+fn plugin_error(error: ArchiveError) -> PluginError {
+    PluginError::new(error.status(), error.to_string())
 }
 
 /// Versioned native plugin entry point. Only the host header is negotiated:

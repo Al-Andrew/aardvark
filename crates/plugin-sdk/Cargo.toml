@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 aardvark-plugin-api = { path = "../plugin-api" }
+zeroize = "1.8.2"
 
 [lints]
 workspace = true

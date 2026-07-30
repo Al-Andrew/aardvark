@@ -17,12 +17,15 @@ use std::{
     time::Duration,
 };
 
-use aardvark_plugin_api::{HostApi, OperationKind, PluginApi, ProgressUnit, Status, capability};
+use aardvark_plugin_api::{HostApi, PluginApi, ProgressUnit, Status, capability};
 use aardvark_plugin_sdk::{
-    AbiAdapter, CancellationToken, Plugin, PluginError, Reporter, Request, wire,
+    AbiAdapter, CancellationToken, Plugin, PluginError, Reporter, Request,
+    typed::{
+        self, DataMode as TypedDataMode, DeleteKind, LocationConnection, LocationRequest,
+        LocationResult, OperationResult, Security,
+    },
 };
 use suppaftp::{FtpError, Mode, RustlsConnector, RustlsFtpStream, Status as FtpStatus, rustls};
-use zeroize::Zeroizing;
 
 pub const PLUGIN_ID: &str = "org.aardvark.ftp";
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -35,8 +38,8 @@ pub const CAPABILITIES: u64 = capability::LOCATION_BROWSE
     | capability::LOCATION_DELETE;
 
 struct Credentials {
-    username: Zeroizing<String>,
-    password: Zeroizing<String>,
+    username: typed::Credential,
+    password: typed::Credential,
 }
 
 impl fmt::Debug for Credentials {
@@ -87,52 +90,22 @@ impl Policy {
 }
 
 impl Connection {
-    fn decode(fields: &[&[u8]]) -> Result<(Self, usize), PluginError> {
-        if fields.len() < 7 {
-            return Err(PluginError::invalid("FTP request needs connection fields"));
-        }
-        let text = |field: &[u8], name| {
-            std::str::from_utf8(field)
-                .map(str::to_owned)
-                .map_err(|_| PluginError::invalid(format!("{name} is not UTF-8")))
-        };
-        let host = text(fields[0], "host")?;
-        if host.is_empty() {
-            return Err(PluginError::invalid("host is empty"));
-        }
-        validate_command_argument(&host, "host")?;
-        let port = text(fields[1], "port")?
-            .parse()
-            .map_err(|_| PluginError::invalid("invalid port"))?;
-        let secure = match fields[2] {
-            b"ftp" => false,
-            b"ftps" => true,
-            _ => return Err(PluginError::invalid("scheme must be ftp or ftps")),
-        };
-        let mode = match fields[3] {
-            b"passive" => DataMode::Passive,
-            b"active" => DataMode::Active,
-            _ => return Err(PluginError::invalid("data mode must be passive or active")),
-        };
-        let username = text(fields[4], "username")?;
-        let password = text(fields[5], "password")?;
-        validate_command_argument(&username, "username")?;
-        validate_command_argument(&password, "password")?;
-        Ok((
-            Self {
-                host,
-                port,
-                secure,
-                mode,
-                additional_root: fields[6].to_vec(),
-                credentials: Credentials {
-                    username: Zeroizing::new(username),
-                    password: Zeroizing::new(password),
-                },
-                policy: Policy::from_environment()?,
+    fn from_typed(connection: LocationConnection) -> Result<Self, PluginError> {
+        Ok(Self {
+            host: connection.host,
+            port: connection.port,
+            secure: connection.security == Security::ExplicitTls,
+            mode: match connection.mode {
+                TypedDataMode::Passive => DataMode::Passive,
+                TypedDataMode::Active => DataMode::Active,
             },
-            7,
-        ))
+            additional_root: connection.additional_trust_root,
+            credentials: Credentials {
+                username: connection.username,
+                password: connection.password,
+            },
+            policy: Policy::from_environment()?,
+        })
     }
 
     fn connect(&self, cancellation: &CancellationToken) -> Result<RustlsFtpStream, PluginError> {
@@ -189,8 +162,11 @@ impl Connection {
         } else {
             ftp
         };
-        ftp.login(&self.credentials.username, &self.credentials.password)
-            .map_err(|_| PluginError::new(Status::IO, "FTP authentication rejected"))?;
+        ftp.login(
+            self.credentials.username.as_str(),
+            self.credentials.password.as_str(),
+        )
+        .map_err(|_| PluginError::new(Status::IO, "FTP authentication rejected"))?;
         if matches!(self.mode, DataMode::Active) {
             ftp = ftp.active_mode(self.policy.connect_timeout);
         } else {
@@ -245,152 +221,84 @@ impl Plugin for FtpPlugin {
         cancellation: CancellationToken,
         reporter: Reporter,
     ) -> Result<Vec<u8>, PluginError> {
-        if request.payload_version != 0 {
-            return Err(PluginError::new(
-                Status::UNSUPPORTED,
-                "unsupported FTP payload version",
-            ));
-        }
         cancellation.check()?;
-        let kind = request.kind;
-        // The ABI adapter owns an ordinary Vec copy. Move it under zeroization
-        // before parsing so credentials are scrubbed when this operation ends.
-        let payload = Zeroizing::new(request.payload);
-        let fields = wire::decode(&payload)?;
-        let (connection, used) = Connection::decode(&fields)?;
-        let result = if kind == OperationKind::LOCATION_CONNECT {
-            require_fields(&fields, used)?;
-            let mut ftp = connection.connect(&cancellation)?;
-            let _ = ftp.quit();
-            wire::encode(&[if connection.secure {
-                b"FTPS (TLS encrypted)"
-            } else {
-                b"FTP (UNENCRYPTED)"
-            }])
-        } else if kind == OperationKind::LOCATION_BROWSE {
-            require_fields(&fields, used + 1)?;
-            let path = remote_field(&fields, used, "browse path")?;
-            let lines = browse(&connection, path, &cancellation)?;
-            let refs: Vec<&[u8]> = lines.iter().map(String::as_bytes).collect();
-            wire::encode(&refs)
-        } else if kind == OperationKind::LOCATION_DOWNLOAD {
-            require_fields(&fields, used + 2)?;
-            let remote = remote_field(&fields, used, "remote path")?;
-            let local = local_field(&fields, used + 1, "local path")?;
-            download(&connection, remote, &local, &cancellation, &reporter)?;
-            wire::encode(&[])
-        } else if kind == OperationKind::LOCATION_UPLOAD {
-            require_fields(&fields, used + 2)?;
-            let local = local_field(&fields, used, "local path")?;
-            let remote = remote_field(&fields, used + 1, "remote path")?;
-            upload(&connection, &local, remote, &cancellation, &reporter)?;
-            wire::encode(&[])
-        } else if kind == OperationKind::LOCATION_RENAME {
-            require_fields(&fields, used + 2)?;
-            let from = remote_field(&fields, used, "source path")?;
-            let to = remote_field(&fields, used + 1, "destination path")?;
-            let mut ftp = connection.connect(&cancellation)?;
-            cancellation.check()?;
-            ftp.rename(from, to)
-                .map_err(|error| operation_error("rename", error, &cancellation))?;
-            let _ = ftp.quit();
-            wire::encode(&[])
-        } else if kind == OperationKind::LOCATION_DELETE {
-            require_fields(&fields, used + 2)?;
-            let path = remote_field(&fields, used, "delete path")?;
-            let kind = fields
-                .get(used + 1)
-                .ok_or_else(|| PluginError::invalid("delete kind is missing"))?;
-            let mut ftp = connection.connect(&cancellation)?;
-            cancellation.check()?;
-            match *kind {
-                b"file" => ftp.rm(path),
-                b"directory" => ftp.rmdir(path),
-                _ => {
-                    return Err(PluginError::invalid(
-                        "delete kind must be file or directory",
-                    ));
-                }
+        let request = typed::Request::from_raw(request)?;
+        let result = match request {
+            typed::Request::Location(LocationRequest::Connect { connection }) => {
+                let connection = Connection::from_typed(connection)?;
+                let secure = connection.secure;
+                let mut ftp = connection.connect(&cancellation)?;
+                let _ = ftp.quit();
+                OperationResult::Location(LocationResult::Connected {
+                    display_name: if secure {
+                        "FTPS (TLS encrypted)"
+                    } else {
+                        "FTP (UNENCRYPTED)"
+                    }
+                    .into(),
+                })
             }
-            .map_err(|error| operation_error("delete", error, &cancellation))?;
-            let _ = ftp.quit();
-            wire::encode(&[])
-        } else {
-            Err(PluginError::new(
-                Status::UNSUPPORTED,
-                "unsupported FTP operation",
-            ))
-        }?;
-        Ok(result)
+            typed::Request::Location(LocationRequest::Browse { connection, path }) => {
+                let connection = Connection::from_typed(connection)?;
+                let entries = browse(&connection, &path, &cancellation)?;
+                OperationResult::Location(LocationResult::Browse { entries })
+            }
+            typed::Request::Location(LocationRequest::Download {
+                connection,
+                remote,
+                local,
+            }) => {
+                let connection = Connection::from_typed(connection)?;
+                download(&connection, &remote, &local, &cancellation, &reporter)?;
+                OperationResult::Location(LocationResult::Completed)
+            }
+            typed::Request::Location(LocationRequest::Upload {
+                connection,
+                local,
+                remote,
+            }) => {
+                let connection = Connection::from_typed(connection)?;
+                upload(&connection, &local, &remote, &cancellation, &reporter)?;
+                OperationResult::Location(LocationResult::Completed)
+            }
+            typed::Request::Location(LocationRequest::Rename {
+                connection,
+                from,
+                to,
+            }) => {
+                let connection = Connection::from_typed(connection)?;
+                let mut ftp = connection.connect(&cancellation)?;
+                cancellation.check()?;
+                ftp.rename(&from, &to)
+                    .map_err(|error| operation_error("rename", error, &cancellation))?;
+                let _ = ftp.quit();
+                OperationResult::Location(LocationResult::Completed)
+            }
+            typed::Request::Location(LocationRequest::Delete {
+                connection,
+                path,
+                kind,
+            }) => {
+                let connection = Connection::from_typed(connection)?;
+                let mut ftp = connection.connect(&cancellation)?;
+                cancellation.check()?;
+                match kind {
+                    DeleteKind::File => ftp.rm(&path),
+                    DeleteKind::Directory => ftp.rmdir(&path),
+                }
+                .map_err(|error| operation_error("delete", error, &cancellation))?;
+                let _ = ftp.quit();
+                OperationResult::Location(LocationResult::Completed)
+            }
+            typed::Request::Archive(_) => {
+                return Err(PluginError::new(
+                    Status::UNSUPPORTED,
+                    "unsupported FTP operation",
+                ));
+            }
+        };
+        result.to_raw()
     }
-}
-
-fn require_fields(fields: &[&[u8]], expected: usize) -> Result<(), PluginError> {
-    if fields.len() == expected {
-        Ok(())
-    } else {
-        Err(PluginError::invalid(format!(
-            "FTP request requires {expected} fields"
-        )))
-    }
-}
-
-fn remote_field<'a>(fields: &'a [&[u8]], index: usize, name: &str) -> Result<&'a str, PluginError> {
-    let value = fields
-        .get(index)
-        .ok_or_else(|| PluginError::invalid(format!("{name} is missing")))?;
-    let value = std::str::from_utf8(value)
-        .map_err(|_| PluginError::invalid(format!("{name} is not UTF-8")))?;
-    validate_command_argument(value, name)?;
-    Ok(value)
-}
-
-fn validate_command_argument(value: &str, name: &str) -> Result<(), PluginError> {
-    if value
-        .as_bytes()
-        .iter()
-        .any(|byte| matches!(byte, 0 | b'\r' | b'\n'))
-    {
-        Err(PluginError::invalid(format!(
-            "{name} contains an FTP command delimiter"
-        )))
-    } else {
-        Ok(())
-    }
-}
-
-fn local_field(fields: &[&[u8]], index: usize, name: &str) -> Result<PathBuf, PluginError> {
-    let value = fields
-        .get(index)
-        .ok_or_else(|| PluginError::invalid(format!("{name} is missing")))?;
-    decode_native_path(value)
-}
-
-#[cfg(unix)]
-fn decode_native_path(bytes: &[u8]) -> Result<PathBuf, PluginError> {
-    use std::ffi::OsString;
-    use std::os::unix::ffi::OsStringExt;
-    if bytes.contains(&0) {
-        return Err(PluginError::invalid("native path contains NUL"));
-    }
-    Ok(PathBuf::from(OsString::from_vec(bytes.to_vec())))
-}
-
-#[cfg(windows)]
-fn decode_native_path(bytes: &[u8]) -> Result<PathBuf, PluginError> {
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
-    if !bytes.len().is_multiple_of(2) {
-        return Err(PluginError::invalid("native Windows path has odd length"));
-    }
-    let wide = bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-        .collect::<Vec<_>>();
-    if wide.contains(&0) {
-        return Err(PluginError::invalid("native path contains NUL"));
-    }
-    Ok(PathBuf::from(OsString::from_wide(&wide)))
 }
 
 #[cfg(unix)]
@@ -742,8 +650,8 @@ mod tests {
     #[test]
     fn credential_debug_output_is_redacted() {
         let credentials = Credentials {
-            username: Zeroizing::new("private-user".into()),
-            password: Zeroizing::new("do-not-log-me".into()),
+            username: "private-user".into(),
+            password: "do-not-log-me".into(),
         };
         let debug = format!("{credentials:?}");
         assert_eq!(

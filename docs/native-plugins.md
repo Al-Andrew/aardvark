@@ -33,6 +33,27 @@ completion, and owns the cancellation/completion state.
 Required callback and function-pointer slots use nullable C representations.
 Consumers reject null required slots before calling them.
 
+## Typed Rust translation
+
+`aardvark-plugin-sdk::typed` provides owned Rust requests and results beside
+the raw ABI request and length-prefixed `wire` codec. The typed interface
+covers the built-in Location operations (connect, browse, download, upload,
+rename, and delete) and archive operations (browse, extract, and create).
+Translation owns the v0 operation numbers, payload version, positional fields,
+and result triples; Rust values remain on their side of the FFI seam.
+
+`Request::to_raw` and `Request::from_raw` preserve the frozen v0 bytes. The raw
+`aardvark-plugin-api` structures and SDK `Request`/`wire` interfaces remain
+available for existing adapters. Built-in typed payloads are limited to 16 MiB.
+Malformed data returns `INVALID_ARGUMENT`, unknown operations and payload
+versions return `UNSUPPORTED`, and payloads over the limit return
+`RESOURCE_LIMIT`, with stable diagnostics from the translation error.
+
+Typed paths are `PathBuf` values. Translation uses native path bytes on Unix
+and little-endian native UTF-16 code units on Windows, so it never requires a
+local path to be UTF-8. Remote FTP paths and protocol fields remain UTF-8 and
+retain the command-delimiter validation described below.
+
 The bundled FTP plugin's security model, timeouts, retry rules, cleanup, and
 path encoding are documented in [FTP and explicit FTPS locations](ftp-ftps.md).
 
