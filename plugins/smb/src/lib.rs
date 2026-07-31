@@ -16,7 +16,10 @@ use std::{
 use aardvark_plugin_api::{HostApi, PluginApi, ProgressUnit, Status, capability};
 use aardvark_plugin_sdk::{
     AbiAdapter, CancellationToken, PluginError, Reporter, TypedLocationPlugin,
-    typed::{DataMode, DeleteKind, LocationConnection, LocationRequest, LocationResult, Security},
+    typed::{
+        DataMode, DeleteKind, LocationConnection, LocationEntry, LocationEntryKind,
+        LocationRequest, LocationResult, Security,
+    },
 };
 use smb2::{ClientConfig, Error as SmbError, ErrorKind, SmbClient};
 use tokio::runtime::{Builder, Runtime};
@@ -199,10 +202,29 @@ impl TypedLocationPlugin for SmbPlugin {
                         .collect();
                     Ok(LocationResult::Browse { entries })
                 }
-                LocationRequest::BrowseEntries { .. } => Err(PluginError::new(
-                    Status::UNSUPPORTED,
-                    "SMB plugin does not advertise location.v1",
-                )),
+                LocationRequest::BrowseEntries { connection, path } => {
+                    validate_remote_path(&path)?;
+                    let (mut client, mut tree) =
+                        Connection::from_typed(connection)?.connect().await?;
+                    cancellation.check()?;
+                    let entries = client
+                        .list_directory(&mut tree, &path)
+                        .await
+                        .map_err(|error| smb_error("browse", error))?
+                        .into_iter()
+                        .filter(|entry| !matches!(entry.name.as_str(), "." | ".."))
+                        .map(|entry| LocationEntry {
+                            name: entry.name,
+                            kind: if entry.is_directory {
+                                LocationEntryKind::Directory
+                            } else {
+                                LocationEntryKind::File
+                            },
+                            size: entry.size,
+                        })
+                        .collect();
+                    Ok(LocationResult::BrowseEntries { entries })
+                }
                 LocationRequest::Download {
                     connection,
                     remote,

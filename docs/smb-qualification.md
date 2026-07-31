@@ -41,7 +41,7 @@ The application connects this provider through
 
 | Environment | Linux host | Windows host | Result |
 | --- | --- | --- | --- |
-| Samba 4.24 | Pending live fixture | Pending | Loopback bind blocked in current sandbox |
+| Samba 4.24 | Passed live on 4.24.4 | Cross-compiles; runtime pending | Signing-required fixture; positive encryption still pending |
 | Windows Server | Pending | Pending | No endpoint available |
 | Synology/QNAP representative NAS | Pending | Pending | No endpoint available |
 | AD domain / Kerberos | Pending | Pending | NTLM-style credential path only |
@@ -64,8 +64,9 @@ Stable support requires the following matrix to pass on Linux and Windows:
   as optional, or encryption as merely preferred.
 - Directory creation, recursive deletion, DFS referrals, durable handles,
   leases and server-side copy are outside the current location interface.
-- Browse results encode `kind`, `size`, and `name` into strings because ABI v0
-  does not yet return typed directory entries.
+- The compatibility `location.v0` path string-encodes browse-entry `kind`,
+  `size`, and `name`. The production manifest advertises `location.v1`, so
+  normal host discovery selects its typed browse entries instead.
 - Streaming transfers are bounded to 64 KiB application buffers, but the
   cancellation interval still depends on a server response completing.
 - Cleanup after a transport loss is best-effort because the disconnected
@@ -75,9 +76,57 @@ Stable support requires the following matrix to pass on Linux and Windows:
   and >4 GiB evidence has not been collected. Do not call SMB support stable
   until the matrix above is recorded.
 
+## Local Samba qualification harness
+
+`crates/aardvark/tests/native_smb_live.rs` provides a reproducible, opt-in
+Samba fixture. It launches isolated `smbd` processes as the current user on
+random loopback ports with temporary configuration, state, logs, and share
+directories. The test builds and packages the exported SMB dynamic library,
+discovers it from `plugin.toml`, and invokes it exclusively through
+`load_native_smb_location_runtime` and the production `LocationRuntime` seam.
+It does not call plugin implementation functions directly.
+
+The harness covers:
+
+- browse, upload, download, rename, file delete, and directory delete;
+- a fresh runtime/session reconnect and rejected credentials with diagnostic
+  redaction;
+- spaces and non-ASCII names in both directions;
+- cancellation during a 32 MiB upload and download, including checks that no
+  destination or `.partial` artifact remains;
+- mandatory signing and rejection when an encryption-required client connects
+  to a fixture with encryption disabled.
+
+It is skipped in ordinary CI because it requires installed `smbd` and
+`smbclient` commands and permission to bind loopback sockets. The harness
+preflights both commands before starting a fixture. Run it explicitly with:
+
+```console
+AARDVARK_SMB_LIVE=1 cargo test -p aardvark --test native_smb_live --locked -- --nocapture
+```
+
+This command passed all three live tests against Samba 4.24.4 on Linux on
+2026-07-31. In particular, the 32 MiB cancellation fixture does not qualify the
+required >4 GiB completed-transfer boundary. Positive encryption-required
+interoperability also remains pending; Samba's required-encryption fixture
+rejected this client during session setup, so the harness records only the
+negative policy case without claiming encryption support.
+
+The SMB plugin and the host-side live-test target both compile for Windows GNU
+with the repository's local MinGW toolchain:
+
+```console
+PATH=/tmp/aardvark-mingw-toolchain/root/usr/bin:$PATH \
+  cargo check -p aardvark-smb-plugin --all-targets --locked \
+  --target x86_64-pc-windows-gnu
+PATH=/tmp/aardvark-mingw-toolchain/root/usr/bin:$PATH \
+  cargo check -p aardvark --test native_smb_live --locked \
+  --target x86_64-pc-windows-gnu
+```
+
+Both checks passed on 2026-07-31. This is compilation evidence only; no Windows
+SMB runtime, Windows Server, NAS, or AD-domain behavior is claimed.
+
 The provider suite invokes unsupported connection variants through the exported
 ABI and exercises parsing, policy mapping, and error redaction in-process. It
-does not claim live SMB interoperability. The current
-`x86_64-pc-windows-gnu` check is evidence-gated too: this environment lacks
-`x86_64-w64-mingw32-gcc`, so neither Windows compilation nor runtime behavior is
-claimed here.
+does not by itself claim live SMB interoperability.
