@@ -31,3 +31,15 @@ _Avoid_: Viewer
 **Command**:
 A named operation that can be invoked from a shortcut, menu, command palette, or script.
 _Avoid_: Action
+
+**Bookmark**:
+A user-named reference to a location, available for navigating either panel to that location.
+_Avoid_: Saved location, favorite
+
+**Credential Profile**:
+A user-named, reusable collection of authentication values that Aardvark supplies to a location provider when opening a location.
+_Avoid_: Login, account
+
+**Provider Form**:
+A host-rendered form whose fields and validation rules are declared by a provider for collecting settings or credentials.
+_Avoid_: Plugin UI, custom widget
