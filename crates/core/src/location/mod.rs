@@ -367,6 +367,8 @@ impl EntryMetadata {
 pub enum Mutation {
     CreateDirectory,
     WriteFile,
+    /// Publish a staged file without replacing an entry created concurrently.
+    WriteFileNoReplace,
     Rename,
     Delete,
     ServerSideCopy,
@@ -378,15 +380,17 @@ pub struct Capabilities(u8);
 impl Capabilities {
     const CREATE_DIRECTORY: u8 = 1 << 0;
     const WRITE_FILE: u8 = 1 << 1;
-    const RENAME: u8 = 1 << 2;
-    const DELETE: u8 = 1 << 3;
-    const SERVER_SIDE_COPY: u8 = 1 << 4;
+    const WRITE_FILE_NO_REPLACE: u8 = 1 << 2;
+    const RENAME: u8 = 1 << 3;
+    const DELETE: u8 = 1 << 4;
+    const SERVER_SIDE_COPY: u8 = 1 << 5;
 
     pub const READ_ONLY: Self = Self(0);
 
     pub const LOCAL: Self = Self(
         Self::CREATE_DIRECTORY
             | Self::WRITE_FILE
+            | Self::WRITE_FILE_NO_REPLACE
             | Self::RENAME
             | Self::DELETE
             | Self::SERVER_SIDE_COPY,
@@ -409,6 +413,7 @@ const fn mutation_flag(mutation: Mutation) -> u8 {
     match mutation {
         Mutation::CreateDirectory => Capabilities::CREATE_DIRECTORY,
         Mutation::WriteFile => Capabilities::WRITE_FILE,
+        Mutation::WriteFileNoReplace => Capabilities::WRITE_FILE_NO_REPLACE,
         Mutation::Rename => Capabilities::RENAME,
         Mutation::Delete => Capabilities::DELETE,
         Mutation::ServerSideCopy => Capabilities::SERVER_SIDE_COPY,

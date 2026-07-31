@@ -806,11 +806,29 @@ impl FileOperation {
                         break;
                     }
                     Err(failure)
-                        if matches!(failure.error(), OperationError::Conflict)
-                            && conflict == ConflictPolicy::Fail =>
+                        if matches!(
+                            failure.error(),
+                            OperationError::Conflict
+                                | OperationError::UnsupportedCapability(
+                                    Mutation::WriteFileNoReplace
+                                )
+                        ) && conflict == ConflictPolicy::Fail =>
                     {
+                        let no_replace_is_unsupported = matches!(
+                            failure.error(),
+                            OperationError::UnsupportedCapability(Mutation::WriteFileNoReplace)
+                        );
                         conflict = match Self::resolve_conflict(&entry.name, interaction).await {
                             ConflictResolution::Replace => ConflictPolicy::Replace,
+                            ConflictResolution::Skip if no_replace_is_unsupported => {
+                                if let (Some(source), Some(destination)) =
+                                    (failure.source.clone(), failure.destination.clone())
+                                {
+                                    latest_refresh = Some((source, destination));
+                                }
+                                skipped += 1;
+                                break;
+                            }
                             ConflictResolution::Skip => ConflictPolicy::Skip,
                             ConflictResolution::Cancel => {
                                 interaction.update(FileOperationUpdate::Cancelled);
@@ -1504,6 +1522,13 @@ impl MoveWorkflow {
         {
             return Err(self.failure(OperationError::Conflict, None, None));
         }
+        if let Err(error) = self
+            .operation
+            .engine
+            .require_capability(destination, Mutation::WriteFileNoReplace)
+        {
+            return Err(self.observed_failure(error, source, destination).await);
+        }
         if let Err(error) = self.operation.engine.require_not_cancelled(cancellation) {
             return Err(self.observed_failure(error, source, destination).await);
         }
@@ -1913,6 +1938,21 @@ impl OperationEngine {
             }
         }
 
+        let publish_policy = match conflict {
+            ConflictPolicy::Replace
+                if self.config.destructive_confirmation == ConfirmationPolicy::NotRequired
+                    || confirmation == Confirmation::Confirmed =>
+            {
+                ExistingEntryPolicy::Replace
+            }
+            ConflictPolicy::Fail | ConflictPolicy::Skip | ConflictPolicy::Replace => {
+                ExistingEntryPolicy::Fail
+            }
+        };
+        if publish_policy == ExistingEntryPolicy::Fail {
+            self.require_capability(destination, Mutation::WriteFileNoReplace)?;
+        }
+
         self.require_not_cancelled(cancellation)?;
         let source_reports_progress = source.reports_read_progress();
         let destination_reports_progress = destination.reports_write_progress();
@@ -1983,17 +2023,6 @@ impl OperationEngine {
                         cleanup: Box::new(cleanup),
                     }),
                 };
-            }
-        };
-        let publish_policy = match conflict {
-            ConflictPolicy::Replace
-                if self.config.destructive_confirmation == ConfirmationPolicy::NotRequired
-                    || confirmation == Confirmation::Confirmed =>
-            {
-                ExistingEntryPolicy::Replace
-            }
-            ConflictPolicy::Fail | ConflictPolicy::Skip | ConflictPolicy::Replace => {
-                ExistingEntryPolicy::Fail
             }
         };
         let publish = observe_transfer(

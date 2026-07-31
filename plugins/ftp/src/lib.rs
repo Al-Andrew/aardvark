@@ -427,31 +427,52 @@ fn upload(
     let copied = copy_stream(&mut input, &mut stream, total, cancellation, reporter);
     if let Err(error) = copied {
         let _ = ftp.abort(stream);
-        cleanup_remote_partial(connection, &temporary);
-        return Err(error);
+        return Err(cleanup_after_upload_failure(connection, &temporary, error));
     }
     if let Err(error) = ftp.finalize_put_stream(stream) {
         drop(ftp);
-        cleanup_remote_partial(connection, &temporary);
-        return Err(operation_error("finish upload", error, cancellation));
+        return Err(cleanup_after_upload_failure(
+            connection,
+            &temporary,
+            operation_error("finish upload", error, cancellation),
+        ));
     }
     if let Err(error) = ftp.rename(temporary.as_str(), remote) {
         drop(ftp);
-        cleanup_remote_partial(connection, &temporary);
-        return Err(operation_error("publish upload", error, cancellation));
+        return Err(cleanup_after_upload_failure(
+            connection,
+            &temporary,
+            operation_error("publish upload", error, cancellation),
+        ));
     }
     let _ = ftp.quit();
     Ok(())
 }
 
-fn cleanup_remote_partial(connection: &Connection, temporary: &str) {
+fn cleanup_after_upload_failure(
+    connection: &Connection,
+    temporary: &str,
+    failure: PluginError,
+) -> PluginError {
+    match cleanup_remote_partial(connection, temporary) {
+        Ok(()) => failure,
+        Err(cleanup) => PluginError::new(
+            failure.status(),
+            format!("{failure}; remote staging cleanup failed: {cleanup}"),
+        ),
+    }
+}
+
+fn cleanup_remote_partial(connection: &Connection, temporary: &str) -> Result<(), PluginError> {
     // An aborted data command can leave the control channel out of sync on
     // some servers. Cleanup therefore reconnects and authenticates afresh.
     let cancellation = CancellationToken::default();
-    if let Ok(mut cleanup) = connection.connect(&cancellation) {
-        let _ = cleanup.rm(temporary);
-        let _ = cleanup.quit();
-    }
+    let mut cleanup = connection.connect(&cancellation)?;
+    cleanup
+        .rm(temporary)
+        .map_err(|error| ftp_error("delete remote upload staging file", error))?;
+    let _ = cleanup.quit();
+    Ok(())
 }
 
 fn validate_data_peer<T>(

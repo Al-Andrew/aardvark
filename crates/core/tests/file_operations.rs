@@ -482,6 +482,7 @@ impl LocationSession for FakeDestination {
     fn capabilities(&self) -> Capabilities {
         Capabilities::none()
             .with(Mutation::WriteFile)
+            .with(Mutation::WriteFileNoReplace)
             .with(Mutation::Delete)
     }
 

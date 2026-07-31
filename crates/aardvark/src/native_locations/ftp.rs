@@ -325,6 +325,9 @@ impl LocationSession for FtpSession {
     }
 
     fn capabilities(&self) -> Capabilities {
+        // location.v0 exposes only unconditional Upload and Rename. FTP RNTO
+        // may overwrite or reject an existing target depending on the server,
+        // so this adapter deliberately does not advertise WriteFileNoReplace.
         Capabilities::none()
             .with(Mutation::WriteFile)
             .with(Mutation::Rename)
@@ -531,6 +534,12 @@ impl PendingWrite for FtpPendingWrite {
         existing: ExistingEntryPolicy,
     ) -> SessionFuture<'static, PublishOutcome<Self::Error>, Self::Error> {
         Box::pin(async move {
+            if existing == ExistingEntryPolicy::Fail {
+                return Err(NativeFtpAdapter::runtime_error(
+                    "publish upload",
+                    FtpError::Unsupported("atomic no-replace publication through location.v0 FTP"),
+                ));
+            }
             if let Some(mut file) = self.file.take() {
                 file.flush().await.map_err(|error| {
                     NativeFtpAdapter::runtime_error(
@@ -569,60 +578,13 @@ impl PendingWrite for FtpPendingWrite {
                     pending: self,
                 });
             }
-            let publish_remote = if existing == ExistingEntryPolicy::Fail {
-                remote_staging(&self.remote)
-            } else {
-                self.remote.clone()
-            };
+            let publish_remote = self.remote.clone();
             let upload = Request::Location(LocationRequest::Upload {
                 connection: self.adapter.inner.connection.clone(),
                 local: self.temporary.clone(),
                 remote: publish_remote.clone(),
             });
             let result = self.controlled_request(upload).await;
-            if result.is_ok() && existing == ExistingEntryPolicy::Fail {
-                let current_entries = match session.listed().await {
-                    Ok(entries) => entries,
-                    Err(error) => {
-                        return match self.remove_remote_staging(&publish_remote).await {
-                            Ok(()) => Err(error),
-                            Err(cleanup) => Err(cleanup),
-                        };
-                    }
-                };
-                let current_conflict = current_entries
-                    .into_iter()
-                    .find(|entry| entry.name() == self.name);
-                if let Some(conflict) = current_conflict {
-                    self.remove_remote_staging(&publish_remote).await?;
-                    return Ok(PublishOutcome::Conflict {
-                        existing: conflict,
-                        pending: self,
-                    });
-                }
-                if self
-                    .context
-                    .as_ref()
-                    .is_some_and(TransferContext::is_cancelled)
-                {
-                    self.remove_remote_staging(&publish_remote).await?;
-                    return Err(NativeFtpAdapter::runtime_error(
-                        "publish upload",
-                        FtpError::Cancelled,
-                    ));
-                }
-                let rename = Request::Location(LocationRequest::Rename {
-                    connection: self.adapter.inner.connection.clone(),
-                    from: publish_remote.clone(),
-                    to: self.remote.clone(),
-                });
-                if let Err(error) = self.controlled_request(rename).await {
-                    return match self.remove_remote_staging(&publish_remote).await {
-                        Ok(()) => Err(error),
-                        Err(cleanup) => Err(cleanup),
-                    };
-                }
-            }
             let cleanup = fs::remove_file(&self.temporary).await;
             result?;
             if let Err(error) = cleanup {
@@ -664,16 +626,6 @@ impl FtpPendingWrite {
             Some(context) => self.adapter.request_controlled(request, context).await,
             None => self.adapter.request(request).await,
         }
-    }
-
-    async fn remove_remote_staging(&self, remote: &str) -> Result<(), RuntimeError> {
-        self.controlled_request(Request::Location(LocationRequest::Delete {
-            connection: self.adapter.inner.connection.clone(),
-            path: remote.to_owned(),
-            kind: DeleteKind::File,
-        }))
-        .await
-        .map(|_| ())
     }
 }
 
@@ -837,23 +789,6 @@ fn remote_name(path: &str) -> &str {
     path.rsplit_once('/').map_or(path, |(_, name)| name)
 }
 
-fn remote_staging(destination: &str) -> String {
-    let (parent, name) = destination
-        .rsplit_once('/')
-        .map_or(("", destination), |(parent, name)| (parent, name));
-    let staged = temporary_path("aardvark-ftp-publish")
-        .file_name()
-        .expect("generated staging path has a file name")
-        .to_string_lossy()
-        .into_owned();
-    let staged = format!(".{name}.{staged}.staged");
-    if parent.is_empty() {
-        staged
-    } else {
-        format!("{parent}/{staged}")
-    }
-}
-
 fn delete_kind(kind: EntryKind) -> DeleteKind {
     if kind == EntryKind::Directory {
         DeleteKind::Directory
@@ -900,7 +835,6 @@ enum FtpError {
     NonUnicodeName,
     InvalidName,
     Conflict,
-    Cancelled,
     UnexpectedResult,
 }
 
@@ -942,7 +876,6 @@ impl fmt::Display for FtpError {
             Self::NonUnicodeName => formatter.write_str("FTP names must be Unicode"),
             Self::InvalidName => formatter.write_str("invalid FTP entry name"),
             Self::Conflict => formatter.write_str("FTP destination already exists"),
-            Self::Cancelled => formatter.write_str("FTP operation was cancelled"),
             Self::UnexpectedResult => formatter.write_str("FTP returned an unexpected result"),
         }
     }

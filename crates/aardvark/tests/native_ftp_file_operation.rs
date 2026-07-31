@@ -12,7 +12,7 @@ use std::{
 
 use aardvark::native_locations::load_native_ftp_location_runtime;
 use aardvark_core::{
-    location::LocationSession,
+    location::{ExistingEntryPolicy, LocationSession, Mutation},
     operation::{
         CancellationToken, ConfirmationPolicy, FileOperation, FileOperationDecision,
         FileOperationEntry, FileOperationInteraction, FileOperationKind, FileOperationPrompt,
@@ -23,7 +23,9 @@ use aardvark_plugin_host::platform_library_name;
 use aardvark_plugin_sdk::typed::{Credential, DataMode, LocationConnection, Security};
 use libunftp::ServerBuilder;
 use tempfile::TempDir;
+use tokio::io::AsyncWriteExt;
 use tokio::runtime::Runtime;
+use tokio::sync::{Mutex, MutexGuard};
 use unftp_sbe_fs::Filesystem;
 
 struct FtpEnvironment {
@@ -86,7 +88,6 @@ struct Interaction {
     cancel_on_progress: Option<CancellationToken>,
     network_probe: Option<NetworkProbe>,
     observed_network_progress: bool,
-    create_late_conflict: Option<PathBuf>,
 }
 
 enum NetworkProbe {
@@ -104,7 +105,6 @@ impl Interaction {
             cancel_on_progress: None,
             network_probe: None,
             observed_network_progress: false,
-            create_late_conflict: None,
         }
     }
 
@@ -112,13 +112,6 @@ impl Interaction {
         Self {
             cancel_on_progress: Some(token),
             network_probe: Some(network_probe),
-            ..Self::default()
-        }
-    }
-
-    fn creating_late_conflict(path: PathBuf) -> Self {
-        Self {
-            create_late_conflict: Some(path),
             ..Self::default()
         }
     }
@@ -135,13 +128,8 @@ impl FileOperationInteraction for Interaction {
                     NetworkProbe::LocalDownload => has_adapter_download_partial(),
                 });
             self.observed_network_progress |= network_progress;
-            if network_progress {
-                if let Some(path) = self.create_late_conflict.take() {
-                    fs::write(path, b"late destination").unwrap();
-                }
-                if let Some(token) = self.cancel_on_progress.take() {
-                    token.cancel();
-                }
+            if network_progress && let Some(token) = self.cancel_on_progress.take() {
+                token.cancel();
             }
         }
         self.updates.push(update);
@@ -164,6 +152,7 @@ async fn cancellation_cleans_local_and_remote_partial_outputs_in_both_directions
     if !qualified_ftp_environment() {
         return;
     }
+    let _qualified_test = qualified_ftp_test_lock().await;
     let package = package_ftp_plugin();
     let ftp = FtpEnvironment::qualified();
     let (runtime, ftp_location) =
@@ -186,6 +175,7 @@ async fn cancellation_cleans_local_and_remote_partial_outputs_in_both_directions
         cancellation.clone(),
         NetworkProbe::Remote(ftp.root.path().to_owned()),
     );
+    interaction.decisions.push(FileOperationDecision::Confirm);
 
     operation
         .run(
@@ -246,10 +236,44 @@ async fn cancellation_cleans_local_and_remote_partial_outputs_in_both_directions
 }
 
 #[tokio::test]
+async fn ftp_location_v0_explicitly_rejects_atomic_no_replace_publication() {
+    if !qualified_ftp_environment() {
+        return;
+    }
+    let _qualified_test = qualified_ftp_test_lock().await;
+    let package = package_ftp_plugin();
+    let ftp = FtpEnvironment::qualified();
+    let (runtime, ftp_location) =
+        load_native_ftp_location_runtime(package.path(), ftp.connection()).unwrap();
+    let remote = runtime.resolve(ftp_location.identity()).unwrap();
+    assert!(!remote.capabilities().supports(Mutation::WriteFileNoReplace));
+
+    let mut pending = remote
+        .begin_write(OsStr::new("defensive-fail.txt"))
+        .await
+        .unwrap();
+    pending
+        .writer()
+        .write_all(b"never published")
+        .await
+        .unwrap();
+    let error = pending
+        .commit(ExistingEntryPolicy::Fail)
+        .await
+        .err()
+        .expect("FTP location.v0 must reject atomic no-replace publication");
+
+    assert!(error_chain(&error).contains("atomic no-replace publication through location.v0 FTP"));
+    assert!(!ftp.root.path().join("defensive-fail.txt").exists());
+    assert_no_adapter_staging("aardvark-ftp-write");
+}
+
+#[tokio::test]
 async fn ftp_inspection_observes_the_current_remote_size() {
     if !qualified_ftp_environment() {
         return;
     }
+    let _qualified_test = qualified_ftp_test_lock().await;
     let package = package_ftp_plugin();
     let ftp = FtpEnvironment::qualified();
     fs::write(ftp.root.path().join("current.txt"), b"old").unwrap();
@@ -264,10 +288,11 @@ async fn ftp_inspection_observes_the_current_remote_size() {
 }
 
 #[tokio::test]
-async fn a_destination_created_during_upload_becomes_a_lifecycle_conflict() {
+async fn ftp_no_replace_publication_prompts_before_uploading() {
     if !qualified_ftp_environment() {
         return;
     }
+    let _qualified_test = qualified_ftp_test_lock().await;
     let package = package_ftp_plugin();
     let ftp = FtpEnvironment::qualified();
     let (runtime, ftp_location) =
@@ -286,8 +311,7 @@ async fn a_destination_created_during_upload_becomes_a_lifecycle_conflict() {
     )
     .unwrap();
     let target = ftp.root.path().join("late.txt");
-    let mut interaction = Interaction::creating_late_conflict(target.clone());
-    interaction.network_probe = Some(NetworkProbe::Remote(ftp.root.path().to_owned()));
+    let mut interaction = Interaction::default();
 
     operation
         .run(
@@ -297,7 +321,7 @@ async fn a_destination_created_during_upload_becomes_a_lifecycle_conflict() {
         )
         .await;
 
-    assert!(interaction.observed_network_progress);
+    assert!(!interaction.observed_network_progress);
     assert!(interaction.updates.iter().any(|update| {
         matches!(
             update,
@@ -308,7 +332,23 @@ async fn a_destination_created_during_upload_becomes_a_lifecycle_conflict() {
         interaction.updates.last(),
         Some(FileOperationUpdate::Cancelled)
     ));
-    assert_eq!(fs::read(target).unwrap(), b"late destination");
+    assert!(!target.exists());
+    assert_no_partial_names(ftp.root.path());
+
+    let mut interaction = Interaction::deciding([FileOperationDecision::Skip]);
+    operation
+        .run(
+            &request(&upload, ftp_location.identity().clone()),
+            &CancellationToken::default(),
+            &mut interaction,
+        )
+        .await;
+    assert!(matches!(
+        interaction.updates.last(),
+        Some(FileOperationUpdate::Completed { skipped: 1, .. })
+    ));
+    assert!(!interaction.observed_network_progress);
+    assert!(!target.exists());
     assert_no_partial_names(ftp.root.path());
 }
 
@@ -317,6 +357,7 @@ async fn local_and_ftp_entries_copy_through_the_production_file_operation_lifecy
     if !qualified_ftp_environment() {
         return;
     }
+    let _qualified_test = qualified_ftp_test_lock().await;
     let package = package_ftp_plugin();
     let ftp = FtpEnvironment::qualified();
     let (runtime, ftp_location) =
@@ -330,7 +371,7 @@ async fn local_and_ftp_entries_copy_through_the_production_file_operation_lifecy
         OperationConfig::new(3, ConfirmationPolicy::NotRequired),
     )
     .unwrap();
-    let mut interaction = Interaction::default();
+    let mut interaction = Interaction::deciding([FileOperationDecision::Confirm]);
 
     operation
         .run(
@@ -388,6 +429,7 @@ async fn conflict_fail_skip_and_replace_are_lifecycle_decisions_in_both_directio
     if !qualified_ftp_environment() {
         return;
     }
+    let _qualified_test = qualified_ftp_test_lock().await;
     let package = package_ftp_plugin();
     let ftp = FtpEnvironment::qualified();
     fs::write(ftp.root.path().join("conflict.txt"), b"remote old").unwrap();
@@ -516,6 +558,11 @@ fn qualified_ftp_environment() -> bool {
     std::env::var_os("AARDVARK_PLUGIN_DIR").is_some()
 }
 
+async fn qualified_ftp_test_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::const_new(());
+    LOCK.lock().await
+}
+
 fn assert_no_partial_names(directory: &std::path::Path) {
     let partial = fs::read_dir(directory)
         .unwrap()
@@ -565,4 +612,14 @@ fn assert_no_adapter_staging(prefix: &str) {
             name.starts_with(prefix) && name.contains(&process)
         });
     assert!(!remained, "{prefix} staging output remained");
+}
+
+fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut messages = Vec::new();
+    let mut current = Some(error);
+    while let Some(error) = current {
+        messages.push(error.to_string());
+        current = error.source();
+    }
+    messages.join(": ")
 }

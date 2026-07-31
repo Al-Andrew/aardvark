@@ -37,6 +37,7 @@ fn local_location_reports_supported_mutations() {
     for mutation in [
         Mutation::CreateDirectory,
         Mutation::WriteFile,
+        Mutation::WriteFileNoReplace,
         Mutation::Rename,
         Mutation::Delete,
         Mutation::ServerSideCopy,

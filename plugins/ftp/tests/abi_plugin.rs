@@ -357,6 +357,102 @@ fn scripted_server_with_store(
     (address, thread)
 }
 
+struct PublicationRaceServer {
+    address: SocketAddr,
+    store: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    thread: thread::JoinHandle<()>,
+}
+
+#[derive(Clone, Copy)]
+enum CleanupBehavior {
+    Delete,
+    RejectDelete,
+    DropConnection,
+}
+
+fn publication_race_server(
+    overwrites_on_rename: bool,
+    cleanup_behavior: CleanupBehavior,
+) -> PublicationRaceServer {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let store = Arc::new(Mutex::new(HashMap::new()));
+    let server_store = Arc::clone(&store);
+    let server = thread::spawn(move || {
+        let connection_count = if overwrites_on_rename { 1 } else { 2 };
+        for connection_index in 0..connection_count {
+            let (mut control, _) = listener.accept().unwrap();
+            if connection_index == 1 && matches!(cleanup_behavior, CleanupBehavior::DropConnection)
+            {
+                continue;
+            }
+            control.write_all(b"220 publication race FTP\r\n").unwrap();
+            let mut reader = BufReader::new(control.try_clone().unwrap());
+            let mut passive = None;
+            let mut rename_from = None;
+            loop {
+                let mut command = String::new();
+                if reader.read_line(&mut command).unwrap() == 0 {
+                    break;
+                }
+                let command = command.trim_end();
+                if command.starts_with("USER ") {
+                    control.write_all(b"331 password required\r\n").unwrap();
+                } else if command.starts_with("PASS ") {
+                    control.write_all(b"230 logged in\r\n").unwrap();
+                } else if command == "EPSV" {
+                    let data = TcpListener::bind("127.0.0.1:0").unwrap();
+                    let port = data.local_addr().unwrap().port();
+                    passive = Some(data);
+                    writeln!(control, "229 Entering Extended Passive Mode (|||{port}|)\r").unwrap();
+                } else if let Some(path) = command.strip_prefix("STOR ") {
+                    let mut data = passive.take().unwrap().accept().unwrap().0;
+                    control.write_all(b"150 opening data\r\n").unwrap();
+                    let mut bytes = Vec::new();
+                    data.read_to_end(&mut bytes).unwrap();
+                    server_store.lock().unwrap().insert(path.to_owned(), bytes);
+                    control.write_all(b"226 transfer complete\r\n").unwrap();
+                } else if let Some(path) = command.strip_prefix("RNFR ") {
+                    rename_from = Some(path.to_owned());
+                    control.write_all(b"350 rename pending\r\n").unwrap();
+                } else if let Some(path) = command.strip_prefix("RNTO ") {
+                    let source = rename_from.take().unwrap();
+                    let mut store = server_store.lock().unwrap();
+                    // This is the race AAR-35 is about: another client publishes
+                    // after the last observation but immediately before RNTO.
+                    store.insert(path.to_owned(), b"late destination".to_vec());
+                    if overwrites_on_rename {
+                        let bytes = store.remove(&source).unwrap();
+                        store.insert(path.to_owned(), bytes);
+                        control.write_all(b"250 renamed\r\n").unwrap();
+                    } else {
+                        control
+                            .write_all(b"553 destination already exists\r\n")
+                            .unwrap();
+                    }
+                } else if let Some(path) = command.strip_prefix("DELE ") {
+                    if matches!(cleanup_behavior, CleanupBehavior::RejectDelete) {
+                        control.write_all(b"550 delete rejected\r\n").unwrap();
+                    } else {
+                        server_store.lock().unwrap().remove(path);
+                        control.write_all(b"250 deleted\r\n").unwrap();
+                    }
+                } else if command == "QUIT" {
+                    control.write_all(b"221 bye\r\n").unwrap();
+                    break;
+                } else {
+                    control.write_all(b"500 unsupported\r\n").unwrap();
+                }
+            }
+        }
+    });
+    PublicationRaceServer {
+        address,
+        store,
+        thread: server,
+    }
+}
+
 fn interrupted_download_server() -> (SocketAddr, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -1082,6 +1178,81 @@ fn typed_location_interface_exercises_all_operations_through_the_stable_abi() {
     });
     assert_eq!(status, Status::OK, "{}", String::from_utf8_lossy(&error));
     assert_eq!(result, Some(LocationResult::Completed));
+}
+
+#[test]
+fn replace_publication_is_one_rename_and_preserves_a_late_destination_on_rejection() {
+    for overwrites_on_rename in [true, false] {
+        let server = publication_race_server(overwrites_on_rename, CleanupBehavior::Delete);
+        let local = tempfile::tempdir().unwrap();
+        let source = local.path().join("source.bin");
+        fs::write(&source, b"replacement").unwrap();
+
+        let (status, _, error) = invoke_typed_location(LocationRequest::Upload {
+            connection: typed_connection_with(server.address, DataMode::Passive, "secret"),
+            local: source,
+            remote: "destination.bin".into(),
+        });
+
+        if overwrites_on_rename {
+            assert_eq!(status, Status::OK, "{}", String::from_utf8_lossy(&error));
+            assert_eq!(
+                server.store.lock().unwrap().get("destination.bin").unwrap(),
+                b"replacement"
+            );
+        } else {
+            assert_eq!(status, Status::IO);
+            assert_eq!(
+                server.store.lock().unwrap().get("destination.bin").unwrap(),
+                b"late destination"
+            );
+        }
+        server.thread.join().unwrap();
+        assert!(
+            server
+                .store
+                .lock()
+                .unwrap()
+                .keys()
+                .all(|path| !path.contains(".partial")),
+            "remote staging remained after RNTO outcome"
+        );
+    }
+}
+
+#[test]
+fn publication_reports_remote_staging_cleanup_failures() {
+    for cleanup_behavior in [
+        CleanupBehavior::RejectDelete,
+        CleanupBehavior::DropConnection,
+    ] {
+        let server = publication_race_server(false, cleanup_behavior);
+        let local = tempfile::tempdir().unwrap();
+        let source = local.path().join("source.bin");
+        fs::write(&source, b"replacement").unwrap();
+
+        let (status, _, error) = invoke_typed_location(LocationRequest::Upload {
+            connection: typed_connection_with(server.address, DataMode::Passive, "secret"),
+            local: source,
+            remote: "destination.bin".into(),
+        });
+
+        assert_eq!(status, Status::IO);
+        let error = String::from_utf8_lossy(&error);
+        assert!(error.contains("FTP publish upload failed"), "{error}");
+        assert!(error.contains("remote staging cleanup failed"), "{error}");
+        server.thread.join().unwrap();
+        let store = server.store.lock().unwrap();
+        assert_eq!(
+            store.get("destination.bin").unwrap(),
+            b"late destination",
+            "failed cleanup must not disturb the concurrently published target"
+        );
+        assert!(
+            store.keys().any(|path| path.contains(".partial")),
+            "a reported cleanup failure must honestly leave the staging file observable"
+        );
+    }
 }
 
 #[test]
