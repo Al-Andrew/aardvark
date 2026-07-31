@@ -143,7 +143,7 @@ defensive policy, not a sandbox against a malicious native plugin.
 
 ## FTP location plugin
 
-The bundled FTP plugin is another ordinary `location.v0` ABI consumer and
+The bundled FTP plugin is another ordinary Location ABI consumer and
 receives no privileged host services. It supports FTP and explicit FTPS
 (`AUTH TLS`), passive and active data connections, browsing, streaming upload
 and download, rename, and file or directory deletion. Its implementation
@@ -165,6 +165,17 @@ remote path; rename adds old and new remote paths; delete adds a remote path
 and `file` or `directory`. Remote paths reject NUL, carriage return, and line
 feed to prevent command injection. Credentials are zeroed when a request
 finishes and are never included in errors or debug output.
+
+`location.v0` is frozen: its browse result remains a list of raw server lines,
+and its request and result bytes are covered by fixtures. `location.v1` is an
+additive interface over the same C ABI and operation number. Only browse uses
+payload version 1; its result is a sequence of `(UTF-8 name, kind byte, u64
+size)` triples. Kind values are file, directory, symlink, and other. Plugins
+may advertise both versions, and the host prefers v1 while retaining the v0
+decoder for existing compiled plugins. The bundled FTP provider uses MLSD
+facts when the server advertises MLST/MLSD through FEAT, otherwise it parses
+the server's LIST dialect. A malformed entry fails the whole browse with
+`CORRUPT_DATA`; it is never silently omitted.
 
 Transfers use a fixed 64 KiB buffer. Downloads are written to a unique sibling
 partial file, synced, and renamed into place; the destination must not already

@@ -22,9 +22,12 @@ use aardvark_plugin_host::{HostError, LoadedPlugin};
 use aardvark_plugin_sdk::{
     PluginError, client,
     typed::{
-        DeleteKind, LocationConnection, LocationRequest, LocationResult, OperationResult, Request,
+        DeleteKind, LocationConnection, LocationEntry as NativeEntry,
+        LocationEntryKind as NativeEntryKind, LocationRequest, LocationResult, OperationResult,
+        Request,
     },
 };
+use suppaftp::list::ListParser;
 use tokio::{
     fs,
     io::{AsyncWrite, AsyncWriteExt},
@@ -62,7 +65,14 @@ struct FtpInner {
     connection: LocationConnection,
     root: LocationId,
     display_name: OsString,
+    interface: LocationInterface,
     entries: Mutex<HashMap<EntryId, FtpEntry>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum LocationInterface {
+    V0,
+    V1,
 }
 
 #[derive(Clone)]
@@ -76,6 +86,7 @@ impl NativeFtpAdapter {
     pub(super) fn new(
         plugin: LoadedPlugin,
         connection: LocationConnection,
+        interface: LocationInterface,
     ) -> Result<(Self, NativeFtpLocation), NativeLocationError> {
         for (capability, name) in REQUIRED_CAPABILITIES {
             if plugin.capabilities() & capability == 0 {
@@ -100,6 +111,7 @@ impl NativeFtpAdapter {
                     connection,
                     root,
                     display_name: display_name.into(),
+                    interface,
                     entries: Mutex::new(HashMap::new()),
                 }),
             },
@@ -259,16 +271,33 @@ impl FtpSession {
     }
 
     async fn listed(&self) -> Result<Vec<Entry>, RuntimeError> {
-        let request = Request::Location(LocationRequest::Browse {
-            connection: self.adapter.inner.connection.clone(),
-            path: self.path.clone(),
+        let request = Request::Location(match self.adapter.inner.interface {
+            LocationInterface::V1 => LocationRequest::BrowseEntries {
+                connection: self.adapter.inner.connection.clone(),
+                path: self.path.clone(),
+            },
+            LocationInterface::V0 => LocationRequest::Browse {
+                connection: self.adapter.inner.connection.clone(),
+                path: self.path.clone(),
+            },
         });
         let result = self.adapter.request(request).await?;
-        let OperationResult::Location(LocationResult::Browse { entries }) = result else {
-            return Err(NativeFtpAdapter::runtime_error(
-                "list location",
-                FtpError::UnexpectedResult,
-            ));
+        let entries = match result {
+            OperationResult::Location(LocationResult::BrowseEntries { entries }) => entries,
+            OperationResult::Location(LocationResult::Browse { entries })
+                if self.adapter.inner.interface == LocationInterface::V0 =>
+            {
+                entries
+                    .into_iter()
+                    .map(|line| parse_legacy_listing(&line))
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+            _ => {
+                return Err(NativeFtpAdapter::runtime_error(
+                    "list location",
+                    FtpError::UnexpectedResult,
+                ));
+            }
         };
         let mut registry = self
             .adapter
@@ -277,9 +306,15 @@ impl FtpSession {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut visible = Vec::new();
-        for line in entries {
-            let Some(parsed) = parse_listing(&line) else {
+        for parsed in entries {
+            if matches!(parsed.name.as_str(), "." | "..") {
                 continue;
+            }
+            let kind = match parsed.kind {
+                NativeEntryKind::File => EntryKind::File,
+                NativeEntryKind::Directory => EntryKind::Directory,
+                NativeEntryKind::Symlink => EntryKind::Symlink,
+                NativeEntryKind::Other => EntryKind::Other,
             };
             let path = if self.path.is_empty() {
                 parsed.name.clone()
@@ -294,7 +329,7 @@ impl FtpSession {
                     &self.identity,
                     path.as_bytes().to_vec(),
                     parsed.name.into(),
-                    parsed.kind,
+                    kind,
                 )
                 .map_err(|_| {
                     NativeFtpAdapter::runtime_error("list location", FtpError::InvalidName)
@@ -303,8 +338,8 @@ impl FtpSession {
                 entry.id().clone(),
                 FtpEntry {
                     path,
-                    kind: parsed.kind,
-                    len: parsed.len,
+                    kind,
+                    len: parsed.size,
                 },
             );
             visible.push(entry);
@@ -755,30 +790,29 @@ fn make_entry(
     Ok(entry)
 }
 
-struct ParsedListing {
-    name: String,
-    kind: EntryKind,
-    len: u64,
-}
-
-fn parse_listing(line: &str) -> Option<ParsedListing> {
-    let mut fields = line.split_whitespace();
-    let mode = fields.next()?;
-    let kind = match mode.as_bytes().first()? {
-        b'-' => EntryKind::File,
-        b'd' => EntryKind::Directory,
-        b'l' => EntryKind::Symlink,
-        _ => EntryKind::Other,
+fn parse_legacy_listing(line: &str) -> Result<NativeEntry, RuntimeError> {
+    let file = ListParser::parse_posix(line)
+        .or_else(|_| ListParser::parse_dos(line))
+        .map_err(|error| {
+            NativeFtpAdapter::runtime_error(
+                "decode legacy location.v0 listing",
+                FtpError::MalformedListing(error.to_string()),
+            )
+        })?;
+    let kind = if file.is_file() {
+        NativeEntryKind::File
+    } else if file.is_directory() {
+        NativeEntryKind::Directory
+    } else if file.is_symlink() {
+        NativeEntryKind::Symlink
+    } else {
+        NativeEntryKind::Other
     };
-    fields.next()?;
-    fields.next()?;
-    fields.next()?;
-    let len = fields.next()?.parse().ok()?;
-    fields.next()?;
-    fields.next()?;
-    fields.next()?;
-    let name = fields.collect::<Vec<_>>().join(" ");
-    (!name.is_empty() && name != "." && name != "..").then_some(ParsedListing { name, kind, len })
+    Ok(NativeEntry {
+        name: file.name().to_owned(),
+        kind,
+        size: file.size() as u64,
+    })
 }
 
 fn remote_parent(path: &str) -> &str {
@@ -834,6 +868,7 @@ enum FtpError {
     UnknownEntry,
     NonUnicodeName,
     InvalidName,
+    MalformedListing(String),
     Conflict,
     UnexpectedResult,
 }
@@ -844,6 +879,7 @@ impl FtpError {
             Self::Plugin { status, .. } if *status == Status::CORRUPT_DATA => {
                 Some(AdapterFailureKind::CorruptData)
             }
+            Self::MalformedListing(_) => Some(AdapterFailureKind::CorruptData),
             Self::Plugin { status, .. } if *status == Status::RESOURCE_LIMIT => {
                 Some(AdapterFailureKind::ResourceLimit)
             }
@@ -875,6 +911,7 @@ impl fmt::Display for FtpError {
             Self::UnknownEntry => formatter.write_str("unknown FTP entry identity"),
             Self::NonUnicodeName => formatter.write_str("FTP names must be Unicode"),
             Self::InvalidName => formatter.write_str("invalid FTP entry name"),
+            Self::MalformedListing(error) => write!(formatter, "malformed FTP listing: {error}"),
             Self::Conflict => formatter.write_str("FTP destination already exists"),
             Self::UnexpectedResult => formatter.write_str("FTP returned an unexpected result"),
         }

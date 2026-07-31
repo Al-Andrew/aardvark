@@ -140,14 +140,13 @@ fn load_native_location_runtime_inner(
             .interfaces
             .iter()
             .any(|interface| interface == ARCHIVE_INTERFACE);
-        let is_remote = remote_connection.as_ref().is_some_and(|(id, _)| {
-            discovered.manifest.id == *id
-                && discovered
-                    .manifest
-                    .interfaces
-                    .iter()
-                    .any(|interface| interface == "location.v0")
-        });
+        let is_remote =
+            remote_connection.as_ref().is_some_and(|(id, _)| {
+                discovered.manifest.id == *id
+                    && discovered.manifest.interfaces.iter().any(|interface| {
+                        matches!(interface.as_str(), "location.v0" | "location.v1")
+                    })
+            });
         if !is_archive && !is_remote {
             continue;
         }
@@ -164,7 +163,17 @@ fn load_native_location_runtime_inner(
                 .expect("remote discovery is qualified by a connection")
                 .1
                 .clone();
-            let (adapter, location) = ftp::NativeFtpAdapter::new(plugin, connection)?;
+            let interface = if discovered
+                .manifest
+                .interfaces
+                .iter()
+                .any(|interface| interface == "location.v1")
+            {
+                ftp::LocationInterface::V1
+            } else {
+                ftp::LocationInterface::V0
+            };
+            let (adapter, location) = ftp::NativeFtpAdapter::new(plugin, connection, interface)?;
             runtime
                 .register(adapter)
                 .map_err(NativeLocationError::Runtime)?;

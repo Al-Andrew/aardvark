@@ -26,6 +26,26 @@ fn bundled_manifests_match_the_host_release_and_frozen_abi() {
 }
 
 #[test]
+fn bundled_ftp_plugin_advertises_additive_location_versions() {
+    let manifest = Manifest::parse(include_str!("../../../plugins/ftp/plugin.toml")).unwrap();
+
+    assert!(
+        manifest
+            .interfaces
+            .iter()
+            .any(|value| value == "location.v0")
+    );
+    assert!(
+        manifest
+            .interfaces
+            .iter()
+            .any(|value| value == "location.v1")
+    );
+    assert_eq!(manifest.abi.min, ABI_VERSION);
+    assert_eq!(manifest.abi.max, ABI_VERSION);
+}
+
+#[test]
 fn package_verification_rejects_an_empty_plugin_directory() {
     let package = tempfile::tempdir().unwrap();
 

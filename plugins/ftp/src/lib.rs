@@ -25,7 +25,9 @@ use aardvark_plugin_sdk::{
         LocationResult, Security,
     },
 };
-use suppaftp::{FtpError, Mode, RustlsConnector, RustlsFtpStream, Status as FtpStatus, rustls};
+use suppaftp::{
+    FtpError, Mode, RustlsConnector, RustlsFtpStream, Status as FtpStatus, list::ListParser, rustls,
+};
 
 pub const PLUGIN_ID: &str = "org.aardvark.ftp";
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -239,8 +241,13 @@ impl TypedLocationPlugin for FtpPlugin {
             }
             LocationRequest::Browse { connection, path } => {
                 let connection = Connection::from_typed(connection)?;
-                let entries = browse(&connection, &path, &cancellation)?;
+                let entries = browse_raw(&connection, &path, &cancellation)?;
                 LocationResult::Browse { entries }
+            }
+            LocationRequest::BrowseEntries { connection, path } => {
+                let connection = Connection::from_typed(connection)?;
+                let entries = browse_entries(&connection, &path, &cancellation)?;
+                LocationResult::BrowseEntries { entries }
             }
             LocationRequest::Download {
                 connection,
@@ -294,18 +301,29 @@ impl TypedLocationPlugin for FtpPlugin {
     }
 }
 
-fn browse(
+fn browse_raw(
     connection: &Connection,
     path: &str,
     cancellation: &CancellationToken,
 ) -> Result<Vec<String>, PluginError> {
     let mut ftp = connection.connect(cancellation)?;
-    let peer = connection.control_peer(&ftp)?;
     let command = if path.is_empty() {
         "LIST".to_owned()
     } else {
         format!("LIST {path}")
     };
+    let lines = read_listing_lines(connection, &mut ftp, command, cancellation)?;
+    let _ = ftp.quit();
+    Ok(lines)
+}
+
+fn read_listing_lines(
+    connection: &Connection,
+    ftp: &mut RustlsFtpStream,
+    command: String,
+    cancellation: &CancellationToken,
+) -> Result<Vec<String>, PluginError> {
+    let peer = connection.control_peer(ftp)?;
     let mut stream = ftp
         .custom_data_command(command, &[FtpStatus::AboutToSend, FtpStatus::AlreadyOpen])
         .map_err(|error| operation_error("start browse", error, cancellation))?
@@ -335,12 +353,147 @@ fn browse(
     }
     ftp.close_data_connection(stream)
         .map_err(|error| operation_error("finish browse", error, cancellation))?;
-    let _ = ftp.quit();
-    Ok(String::from_utf8_lossy(&bytes)
+    decode_listing_lines(bytes)
+}
+
+fn decode_listing_lines(bytes: Vec<u8>) -> Result<Vec<String>, PluginError> {
+    Ok(String::from_utf8(bytes)
+        .map_err(|error| {
+            PluginError::with_source(
+                Status::CORRUPT_DATA,
+                "FTP directory listing is not valid UTF-8",
+                error,
+            )
+        })?
         .lines()
         .map(|line| line.trim_end_matches('\r').to_owned())
         .filter(|line| !line.is_empty())
         .collect())
+}
+
+fn browse_entries(
+    connection: &Connection,
+    path: &str,
+    cancellation: &CancellationToken,
+) -> Result<Vec<aardvark_plugin_sdk::typed::LocationEntry>, PluginError> {
+    let mut ftp = connection.connect(cancellation)?;
+    cancellation.check()?;
+    let supports_mlsd = ftp
+        .feat()
+        .map(|features| {
+            features
+                .keys()
+                .any(|feature| matches!(feature.to_ascii_uppercase().as_str(), "MLST" | "MLSD"))
+        })
+        .unwrap_or(false);
+    let command = if supports_mlsd {
+        if path.is_empty() {
+            "MLSD".to_owned()
+        } else {
+            format!("MLSD {path}")
+        }
+    } else if path.is_empty() {
+        "LIST".to_owned()
+    } else {
+        format!("LIST {path}")
+    };
+    let lines = read_listing_lines(connection, &mut ftp, command, cancellation)?;
+    let entries = parse_directory_entries(
+        &lines,
+        if supports_mlsd {
+            ListingFormat::Mlsd
+        } else {
+            ListingFormat::List
+        },
+    )?;
+    let _ = ftp.quit();
+    Ok(entries)
+}
+
+#[derive(Clone, Copy)]
+enum ListingFormat {
+    Mlsd,
+    List,
+}
+
+fn parse_directory_entries(
+    lines: &[String],
+    format: ListingFormat,
+) -> Result<Vec<aardvark_plugin_sdk::typed::LocationEntry>, PluginError> {
+    lines
+        .iter()
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let file = match format {
+                ListingFormat::Mlsd => {
+                    validate_mlsd_line(line)?;
+                    ListParser::parse_mlsd(line).map_err(|error| {
+                        PluginError::with_source(
+                            Status::CORRUPT_DATA,
+                            "FTP directory entry is malformed",
+                            error,
+                        )
+                    })?
+                }
+                ListingFormat::List => ListParser::parse_posix(line)
+                    .or_else(|_| ListParser::parse_dos(line))
+                    .map_err(|error| {
+                        PluginError::with_source(
+                            Status::CORRUPT_DATA,
+                            "FTP directory entry is malformed",
+                            error,
+                        )
+                    })?,
+            };
+            Ok(file)
+        })
+        .filter_map(|result| match result {
+            Ok(file) if matches!(file.name(), "." | "..") => None,
+            other => Some(other),
+        })
+        .map(|result| {
+            let file = result?;
+            let kind = if file.is_file() {
+                aardvark_plugin_sdk::typed::LocationEntryKind::File
+            } else if file.is_directory() {
+                aardvark_plugin_sdk::typed::LocationEntryKind::Directory
+            } else if file.is_symlink() {
+                aardvark_plugin_sdk::typed::LocationEntryKind::Symlink
+            } else {
+                aardvark_plugin_sdk::typed::LocationEntryKind::Other
+            };
+            Ok(aardvark_plugin_sdk::typed::LocationEntry {
+                name: file.name().to_owned(),
+                kind,
+                size: u64::try_from(file.size()).map_err(|_| {
+                    PluginError::new(Status::RESOURCE_LIMIT, "FTP entry size exceeds u64")
+                })?,
+            })
+        })
+        .collect()
+}
+
+fn validate_mlsd_line(line: &str) -> Result<(), PluginError> {
+    let (facts, name) = line.split_once(' ').ok_or_else(malformed_listing)?;
+    if facts.is_empty() || name.is_empty() || !facts.ends_with(';') {
+        return Err(malformed_listing());
+    }
+    let mut has_type = false;
+    for fact in facts.trim_end_matches(';').split(';') {
+        let (key, value) = fact.split_once('=').ok_or_else(malformed_listing)?;
+        if key.is_empty() || value.is_empty() {
+            return Err(malformed_listing());
+        }
+        has_type |= key.eq_ignore_ascii_case("type");
+    }
+    if !has_type {
+        return Err(malformed_listing());
+    }
+    Ok(())
+}
+
+fn malformed_listing() -> PluginError {
+    PluginError::new(Status::CORRUPT_DATA, "FTP directory entry is malformed")
 }
 
 fn download(
@@ -646,6 +799,12 @@ pub unsafe extern "C" fn aardvark_plugin_entry_v0(host: *const HostApi) -> *cons
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aardvark_plugin_sdk::typed::LocationEntryKind;
+    use std::{
+        io::{BufRead, BufReader},
+        net::TcpListener,
+        thread,
+    };
 
     #[test]
     fn credential_debug_output_is_redacted() {
@@ -660,5 +819,179 @@ mod tests {
         );
         assert!(!debug.contains("private-user"));
         assert!(!debug.contains("do-not-log-me"));
+    }
+
+    #[test]
+    fn typed_listing_parses_mlsd_names_with_spaces_and_metadata() {
+        let entries = parse_directory_entries(
+            &[
+                "type=file;size=8192;modify=20181105163248; quarterly report.txt".into(),
+                "type=dir;size=0;modify=20181105163248; nested folder".into(),
+            ],
+            ListingFormat::Mlsd,
+        )
+        .unwrap();
+
+        assert_eq!(entries[0].name, "quarterly report.txt");
+        assert_eq!(entries[0].kind, LocationEntryKind::File);
+        assert_eq!(entries[0].size, 8192);
+        assert_eq!(entries[1].name, "nested folder");
+        assert_eq!(entries[1].kind, LocationEntryKind::Directory);
+    }
+
+    #[test]
+    fn typed_listing_accepts_representative_posix_and_dos_variants() {
+        let posix = parse_directory_entries(
+            &["-rw-r--r-- 1 user group 1234 Nov 5 13:46 posix name.txt".into()],
+            ListingFormat::List,
+        )
+        .unwrap();
+        let dos = parse_directory_entries(
+            &["11-05-18  01:46PM       <DIR>          DOS Folder".into()],
+            ListingFormat::List,
+        )
+        .unwrap();
+
+        assert_eq!(posix[0].name, "posix name.txt");
+        assert_eq!(posix[0].size, 1234);
+        assert_eq!(dos[0].name, "DOS Folder");
+        assert_eq!(dos[0].kind, LocationEntryKind::Directory);
+    }
+
+    #[test]
+    fn malformed_listing_is_not_silently_skipped() {
+        let error =
+            parse_directory_entries(&["definitely not a listing".into()], ListingFormat::List)
+                .unwrap_err();
+
+        assert_eq!(error.status(), Status::CORRUPT_DATA);
+        assert_eq!(error.to_string(), "FTP directory entry is malformed");
+    }
+
+    #[test]
+    fn listing_bytes_must_be_strict_utf8() {
+        let error = decode_listing_lines(vec![b'f', b'i', 0xff, b'e']).unwrap_err();
+
+        assert_eq!(error.status(), Status::CORRUPT_DATA);
+        assert_eq!(
+            error.to_string(),
+            "FTP directory listing is not valid UTF-8"
+        );
+    }
+
+    #[test]
+    fn mlsd_requires_well_formed_facts_including_type() {
+        for malformed in [
+            "factless.txt",
+            " factless.txt",
+            "size=12; missing type.txt",
+            "type=file missing terminator.txt",
+            "type=; empty value.txt",
+            "type=file;broken; malformed fact.txt",
+        ] {
+            let error =
+                parse_directory_entries(&[malformed.into()], ListingFormat::Mlsd).unwrap_err();
+            assert_eq!(error.status(), Status::CORRUPT_DATA, "{malformed}");
+            assert_eq!(
+                error.to_string(),
+                "FTP directory entry is malformed",
+                "{malformed}"
+            );
+        }
+    }
+
+    #[test]
+    fn feature_negotiation_selects_mlsd_and_falls_back_to_list() {
+        let (mlsd_entries, mlsd_commands) = browse_from_scripted_server(true);
+        assert_eq!(mlsd_entries[0].name, "typed report.txt");
+        assert!(mlsd_commands.iter().any(|command| command == "MLSD"));
+        assert!(!mlsd_commands.iter().any(|command| command == "LIST"));
+
+        let (list_entries, list_commands) = browse_from_scripted_server(false);
+        assert_eq!(list_entries[0].name, "legacy report.txt");
+        assert!(list_commands.iter().any(|command| command == "LIST"));
+        assert!(!list_commands.iter().any(|command| command == "MLSD"));
+    }
+
+    fn browse_from_scripted_server(
+        advertise_mlst: bool,
+    ) -> (Vec<aardvark_plugin_sdk::typed::LocationEntry>, Vec<String>) {
+        let control = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = control.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = control.accept().unwrap();
+            stream.write_all(b"220 scripted FTP ready\r\n").unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut commands = Vec::new();
+            let mut data_listener = None;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                let command = line.trim_end_matches(['\r', '\n']).to_owned();
+                let verb = command
+                    .split_once(' ')
+                    .map_or(command.as_str(), |(verb, _)| verb);
+                commands.push(command.clone());
+                match verb {
+                    "USER" => stream.write_all(b"331 password required\r\n").unwrap(),
+                    "PASS" => stream.write_all(b"230 logged in\r\n").unwrap(),
+                    "FEAT" if advertise_mlst => stream
+                        .write_all(b"211-Features\r\n MLST type*;size*;\r\n211 End\r\n")
+                        .unwrap(),
+                    "FEAT" => stream.write_all(b"211 no features\r\n").unwrap(),
+                    "EPSV" => {
+                        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                        let port = listener.local_addr().unwrap().port();
+                        stream
+                            .write_all(
+                                format!("229 Entering Extended Passive Mode (|||{port}|)\r\n")
+                                    .as_bytes(),
+                            )
+                            .unwrap();
+                        data_listener = Some(listener);
+                    }
+                    "MLSD" | "LIST" => {
+                        stream.write_all(b"150 opening data\r\n").unwrap();
+                        let (mut data, _) = data_listener.take().unwrap().accept().unwrap();
+                        let listing = if verb == "MLSD" {
+                            b"type=file;size=7; typed report.txt\r\n".as_slice()
+                        } else {
+                            b"-rw-r--r-- 1 user group 6 Jul 31 12:00 legacy report.txt\r\n"
+                                .as_slice()
+                        };
+                        data.write_all(listing).unwrap();
+                        drop(data);
+                        stream.write_all(b"226 transfer complete\r\n").unwrap();
+                    }
+                    "QUIT" => {
+                        stream.write_all(b"221 goodbye\r\n").unwrap();
+                        break;
+                    }
+                    unexpected => panic!("unexpected FTP command: {unexpected}: {command}"),
+                }
+            }
+            commands
+        });
+        let connection = Connection {
+            host: address.ip().to_string(),
+            port: address.port(),
+            secure: false,
+            mode: DataMode::Passive,
+            additional_root: Vec::new(),
+            credentials: Credentials {
+                username: "user".into(),
+                password: "password".into(),
+            },
+            policy: Policy {
+                connect_timeout: Duration::from_secs(2),
+                io_timeout: Duration::from_secs(2),
+                max_list_bytes: 4096,
+            },
+        };
+
+        let entries = browse_entries(&connection, "", &CancellationToken::default()).unwrap();
+        (entries, server.join().unwrap())
     }
 }

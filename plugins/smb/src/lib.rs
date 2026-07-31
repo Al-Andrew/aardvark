@@ -199,6 +199,10 @@ impl TypedLocationPlugin for SmbPlugin {
                         .collect();
                     Ok(LocationResult::Browse { entries })
                 }
+                LocationRequest::BrowseEntries { .. } => Err(PluginError::new(
+                    Status::UNSUPPORTED,
+                    "SMB plugin does not advertise location.v1",
+                )),
                 LocationRequest::Download {
                     connection,
                     remote,

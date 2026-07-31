@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use super::typed::{
     ArchiveEntry, ArchiveEntryKind, ArchiveRequest, ArchiveResult, Credential, DataMode,
-    DeleteKind, LocationConnection, LocationRequest, LocationResult, MAX_PAYLOAD_BYTES,
-    OperationResult, Request, Security,
+    DeleteKind, LocationConnection, LocationEntry, LocationEntryKind, LocationRequest,
+    LocationResult, MAX_PAYLOAD_BYTES, OperationResult, Request, Security,
 };
 use super::{RawRequest, wire};
 use aardvark_plugin_api::{FieldKind, OperationKind, Status, operation};
@@ -179,6 +179,71 @@ fn typed_translation_preserves_the_frozen_location_v0_bytes() {
     assert_eq!(raw.payload_version, 0);
     assert_eq!(raw.payload, expected);
     assert_eq!(Request::from_raw(raw).unwrap(), request);
+}
+
+#[test]
+fn location_v1_browse_round_trips_typed_entry_triples_without_changing_v0() {
+    let request = Request::Location(LocationRequest::BrowseEntries {
+        connection: LocationConnection {
+            host: "x".into(),
+            port: 21,
+            security: Security::Plain,
+            mode: DataMode::Passive,
+            username: "u".into(),
+            password: "p".into(),
+            additional_trust_root: Vec::new(),
+        },
+        path: "nested".into(),
+    });
+    let result = OperationResult::Location(LocationResult::BrowseEntries {
+        entries: vec![
+            LocationEntry {
+                name: "report with spaces.txt".into(),
+                kind: LocationEntryKind::File,
+                size: 42,
+            },
+            LocationEntry {
+                name: "folder".into(),
+                kind: LocationEntryKind::Directory,
+                size: 0,
+            },
+        ],
+    });
+
+    let raw = request.to_raw().unwrap();
+    assert_eq!(raw.kind, OperationKind::LOCATION_BROWSE);
+    assert_eq!(raw.payload_version, 1);
+    assert_eq!(Request::from_raw(raw).unwrap(), request);
+    let payload = result.to_raw().unwrap();
+    assert_eq!(
+        OperationResult::from_raw(&request, payload).unwrap(),
+        result
+    );
+}
+
+#[test]
+fn location_v1_rejects_malformed_entry_triples_as_a_structured_failure() {
+    let request = Request::Location(LocationRequest::BrowseEntries {
+        connection: LocationConnection {
+            host: "x".into(),
+            port: 21,
+            security: Security::Plain,
+            mode: DataMode::Passive,
+            username: "u".into(),
+            password: "p".into(),
+            additional_trust_root: Vec::new(),
+        },
+        path: String::new(),
+    });
+    let malformed = wire::encode(&[b"name", &[0]]).unwrap();
+
+    let error = OperationResult::from_raw(&request, malformed).unwrap_err();
+
+    assert_eq!(error.status(), Status::INVALID_ARGUMENT);
+    assert_eq!(
+        error.to_string(),
+        "location browse result fields must form entry triples"
+    );
 }
 
 #[test]

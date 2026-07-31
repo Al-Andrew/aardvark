@@ -614,6 +614,11 @@ pub mod typed {
             connection: LocationConnection,
             path: String,
         },
+        /// Browse through the additive `location.v1` typed-entry contract.
+        BrowseEntries {
+            connection: LocationConnection,
+            path: String,
+        },
         Download {
             connection: LocationConnection,
             remote: String,
@@ -732,7 +737,23 @@ pub mod typed {
     pub enum LocationResult {
         Connected { display_name: String },
         Browse { entries: Vec<String> },
+        BrowseEntries { entries: Vec<LocationEntry> },
         Completed,
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct LocationEntry {
+        pub name: String,
+        pub kind: LocationEntryKind,
+        pub size: u64,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum LocationEntryKind {
+        File,
+        Directory,
+        Symlink,
+        Other,
     }
 
     #[derive(Clone, Debug, Eq, PartialEq)]
@@ -779,7 +800,11 @@ pub mod typed {
                 ),
             };
             let field_refs = fields.iter().map(Vec::as_slice).collect::<Vec<_>>();
-            validate_schema(kind, 0, field_refs.len())?;
+            let payload_version = match self {
+                Self::Location(LocationRequest::BrowseEntries { .. }) => 1,
+                _ => 0,
+            };
+            validate_schema(kind, payload_version, field_refs.len())?;
             let encoded = wire::encode(&field_refs);
             drop(field_refs);
             // The location fields can contain a password. Keep only the raw
@@ -791,7 +816,7 @@ pub mod typed {
             enforce_payload_limit(payload.len())?;
             Ok(RawRequest {
                 kind,
-                payload_version: 0,
+                payload_version,
                 payload: std::mem::take(&mut *payload),
             })
         }
@@ -804,7 +829,9 @@ pub mod typed {
                         "unsupported native-plugin operation",
                     ));
                 };
-                if raw.payload_version != metadata.payload_version {
+                let typed_browse =
+                    raw.kind == OperationKind::LOCATION_BROWSE && raw.payload_version == 1;
+                if raw.payload_version != metadata.payload_version && !typed_browse {
                     return Err(PluginError::new(
                         Status::UNSUPPORTED,
                         "unsupported native-plugin payload version",
@@ -839,7 +866,8 @@ pub mod typed {
                         | OperationKind::LOCATION_RENAME
                         | OperationKind::LOCATION_DELETE
                 ) {
-                    decode_location_request(raw.kind, fields).map(Self::Location)
+                    decode_location_request(raw.kind, raw.payload_version, fields)
+                        .map(Self::Location)
                 } else {
                     unreachable!("operation kind was validated before payload decoding")
                 }
@@ -861,6 +889,9 @@ pub mod typed {
                 Self::Location(LocationResult::Browse { entries }) => {
                     let fields = entries.iter().map(String::as_bytes).collect::<Vec<_>>();
                     wire::encode(&fields)?
+                }
+                Self::Location(LocationResult::BrowseEntries { entries }) => {
+                    encode_location_entries(entries)?
                 }
                 Self::Location(LocationResult::Completed) => wire::encode(&[])?,
                 Self::Archive(ArchiveResult::Browse { entries }) => {
@@ -889,6 +920,10 @@ pub mod typed {
                         .map(|field| utf8(field, "location browse entry"))
                         .collect::<Result<Vec<_>, _>>()?;
                     Ok(Self::Location(LocationResult::Browse { entries }))
+                }
+                Request::Location(LocationRequest::BrowseEntries { .. }) => {
+                    decode_location_entries(&payload)
+                        .map(|entries| Self::Location(LocationResult::BrowseEntries { entries }))
                 }
                 Request::Location(
                     LocationRequest::Download { .. }
@@ -937,6 +972,7 @@ pub mod typed {
                 let connection = match request {
                     LocationRequest::Connect { connection }
                     | LocationRequest::Browse { connection, .. }
+                    | LocationRequest::BrowseEntries { connection, .. }
                     | LocationRequest::Download { connection, .. }
                     | LocationRequest::Upload { connection, .. }
                     | LocationRequest::Rename { connection, .. }
@@ -946,6 +982,10 @@ pub mod typed {
                 match request {
                     LocationRequest::Connect { .. } => {}
                     LocationRequest::Browse { path, .. } => {
+                        validate_command(path, "browse path")?;
+                        size.add(path.len())?;
+                    }
+                    LocationRequest::BrowseEntries { path, .. } => {
                         validate_command(path, "browse path")?;
                         size.add(path.len())?;
                     }
@@ -1003,6 +1043,15 @@ pub mod typed {
                 let mut size = PayloadSize::new();
                 for entry in entries {
                     size.add(entry.len())?;
+                }
+                Ok(())
+            }
+            OperationResult::Location(LocationResult::BrowseEntries { entries }) => {
+                let mut size = PayloadSize::new();
+                for entry in entries {
+                    size.add(entry.name.len())?;
+                    size.add(1)?;
+                    size.add(8)?;
                 }
                 Ok(())
             }
@@ -1103,6 +1152,60 @@ pub mod typed {
             .collect()
     }
 
+    fn encode_location_entries(entries: &[LocationEntry]) -> Result<Vec<u8>, PluginError> {
+        let mut owned = Vec::with_capacity(entries.len().saturating_mul(3));
+        for entry in entries {
+            validate_command(&entry.name, "location entry name")?;
+            if entry.name.is_empty() || entry.name.contains('/') {
+                return Err(PluginError::invalid("invalid location entry name"));
+            }
+            owned.push(entry.name.as_bytes().to_vec());
+            owned.push(vec![match entry.kind {
+                LocationEntryKind::File => 0,
+                LocationEntryKind::Directory => 1,
+                LocationEntryKind::Symlink => 2,
+                LocationEntryKind::Other => 3,
+            }]);
+            owned.push(entry.size.to_le_bytes().to_vec());
+        }
+        let fields = owned.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        wire::encode(&fields)
+    }
+
+    fn decode_location_entries(payload: &[u8]) -> Result<Vec<LocationEntry>, PluginError> {
+        let fields = wire::decode(payload)?;
+        if !fields.len().is_multiple_of(3) {
+            return Err(PluginError::invalid(
+                "location browse result fields must form entry triples",
+            ));
+        }
+        fields
+            .chunks_exact(3)
+            .map(|entry| {
+                let name = command_string(entry[0], "location entry name")?;
+                if name.is_empty() || name.contains('/') {
+                    return Err(PluginError::invalid("invalid location entry name"));
+                }
+                let kind = match entry[1] {
+                    [0] => LocationEntryKind::File,
+                    [1] => LocationEntryKind::Directory,
+                    [2] => LocationEntryKind::Symlink,
+                    [3] => LocationEntryKind::Other,
+                    _ => {
+                        return Err(PluginError::invalid(
+                            "location entry kind must be between 0 and 3",
+                        ));
+                    }
+                };
+                let size =
+                    u64::from_le_bytes(entry[2].try_into().map_err(|_| {
+                        PluginError::invalid("location entry size must be 8 bytes")
+                    })?);
+                Ok(LocationEntry { name, kind, size })
+            })
+            .collect()
+    }
+
     fn encode_location_request(
         request: &LocationRequest,
     ) -> Result<(OperationKind, Vec<Vec<u8>>), PluginError> {
@@ -1111,6 +1214,11 @@ pub mod typed {
                 (OperationKind::LOCATION_CONNECT, connection, Vec::new())
             }
             LocationRequest::Browse { connection, path } => (
+                OperationKind::LOCATION_BROWSE,
+                connection,
+                vec![remote_bytes(path, "browse path")?],
+            ),
+            LocationRequest::BrowseEntries { connection, path } => (
                 OperationKind::LOCATION_BROWSE,
                 connection,
                 vec![remote_bytes(path, "browse path")?],
@@ -1200,6 +1308,7 @@ pub mod typed {
 
     fn decode_location_request(
         kind: OperationKind,
+        payload_version: u32,
         fields: Vec<ValidatedField>,
     ) -> Result<LocationRequest, PluginError> {
         let mut fields = fields.into_iter();
@@ -1207,10 +1316,12 @@ pub mod typed {
         if kind == OperationKind::LOCATION_CONNECT {
             Ok(LocationRequest::Connect { connection })
         } else if kind == OperationKind::LOCATION_BROWSE {
-            Ok(LocationRequest::Browse {
-                connection,
-                path: expect_text(fields.next())?,
-            })
+            let path = expect_text(fields.next())?;
+            if payload_version == 1 {
+                Ok(LocationRequest::BrowseEntries { connection, path })
+            } else {
+                Ok(LocationRequest::Browse { connection, path })
+            }
         } else if kind == OperationKind::LOCATION_DOWNLOAD {
             Ok(LocationRequest::Download {
                 connection,
@@ -1314,7 +1425,9 @@ pub mod typed {
         let metadata = operation::metadata(kind).ok_or_else(|| {
             PluginError::new(Status::UNSUPPORTED, "unsupported native-plugin operation")
         })?;
-        if payload_version != metadata.payload_version {
+        if payload_version != metadata.payload_version
+            && !(kind == OperationKind::LOCATION_BROWSE && payload_version == 1)
+        {
             return Err(PluginError::new(
                 Status::UNSUPPORTED,
                 "unsupported native-plugin payload version",

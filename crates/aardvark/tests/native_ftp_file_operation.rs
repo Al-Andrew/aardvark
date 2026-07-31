@@ -148,6 +148,72 @@ impl FileOperationInteraction for Interaction {
 }
 
 #[tokio::test]
+async fn production_runtime_lists_typed_entries_at_ftp_root_and_nested_locations() {
+    if !qualified_ftp_environment() {
+        return;
+    }
+    let _qualified_test = qualified_ftp_test_lock().await;
+    let package = package_ftp_plugin();
+    let ftp = FtpEnvironment::qualified();
+    fs::create_dir(ftp.root.path().join("nested folder")).unwrap();
+    fs::write(ftp.root.path().join("root report.txt"), b"root").unwrap();
+    fs::write(
+        ftp.root
+            .path()
+            .join("nested folder")
+            .join("nested report.txt"),
+        b"nested",
+    )
+    .unwrap();
+
+    let (runtime, ftp_location) =
+        load_native_ftp_location_runtime(package.path(), ftp.connection()).unwrap();
+    let root = runtime.resolve(ftp_location.identity()).unwrap();
+    let root_entries = root.list().await.unwrap();
+    let folder = root_entries
+        .iter()
+        .find(|entry| entry.name() == OsStr::new("nested folder"))
+        .unwrap();
+    let report = root_entries
+        .iter()
+        .find(|entry| entry.name() == OsStr::new("root report.txt"))
+        .unwrap();
+    assert_eq!(root.inspect(report.id()).await.unwrap().len(), 4);
+
+    let nested = runtime
+        .open_entry(ftp_location.identity(), folder.id())
+        .unwrap();
+    let nested_entries = nested.list().await.unwrap();
+    let nested_report = nested_entries
+        .iter()
+        .find(|entry| entry.name() == OsStr::new("nested report.txt"))
+        .unwrap();
+    assert_eq!(nested.inspect(nested_report.id()).await.unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn location_v0_only_package_lists_through_the_legacy_browse_contract() {
+    if !qualified_ftp_environment() {
+        return;
+    }
+    let _qualified_test = qualified_ftp_test_lock().await;
+    let package = package_ftp_plugin_with_interfaces(&["location.v0"]);
+    let ftp = FtpEnvironment::qualified();
+    fs::write(ftp.root.path().join("legacy report.txt"), b"legacy").unwrap();
+
+    let (runtime, ftp_location) =
+        load_native_ftp_location_runtime(package.path(), ftp.connection()).unwrap();
+    let remote = runtime.resolve(ftp_location.identity()).unwrap();
+    let entries = remote.list().await.unwrap();
+    let report = entries
+        .iter()
+        .find(|entry| entry.name() == OsStr::new("legacy report.txt"))
+        .expect("location.v0 Browse result should be decoded into a runtime entry");
+
+    assert_eq!(remote.inspect(report.id()).await.unwrap().len(), 6);
+}
+
+#[tokio::test]
 async fn cancellation_cleans_local_and_remote_partial_outputs_in_both_directions() {
     if !qualified_ftp_environment() {
         return;
@@ -530,6 +596,10 @@ async fn named(session: &impl LocationSession, name: &str) -> aardvark_core::loc
 }
 
 fn package_ftp_plugin() -> TempDir {
+    package_ftp_plugin_with_interfaces(&["location.v0", "location.v1"])
+}
+
+fn package_ftp_plugin_with_interfaces(interfaces: &[&str]) -> TempDir {
     let build = tempfile::tempdir().unwrap();
     let plugin_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugins/ftp");
     let status = ProcessCommand::new(env!("CARGO"))
@@ -550,7 +620,17 @@ fn package_ftp_plugin() -> TempDir {
         package.join(&library),
     )
     .unwrap();
-    fs::copy(plugin_root.join("plugin.toml"), package.join("plugin.toml")).unwrap();
+    let manifest = fs::read_to_string(plugin_root.join("plugin.toml")).unwrap();
+    let interfaces = interfaces
+        .iter()
+        .map(|interface| format!("\"{interface}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let manifest = manifest.replace(
+        "interfaces = [\"location.v0\", \"location.v1\"]",
+        &format!("interfaces = [{interfaces}]"),
+    );
+    fs::write(package.join("plugin.toml"), manifest).unwrap();
     root
 }
 

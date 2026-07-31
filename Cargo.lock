@@ -16,6 +16,7 @@ dependencies = [
  "crossterm",
  "libunftp",
  "ratatui",
+ "suppaftp",
  "tempfile",
  "tokio",
  "unftp-sbe-fs",
