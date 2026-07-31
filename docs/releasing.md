@@ -54,9 +54,24 @@ system crash record (Windows Error Reporting/Event Viewer, or a Linux core
 dump/journal entry), the package checksum, platform version, and installed
 plugin manifests.
 
-The host cannot safely recover from such a native crash and currently cannot
-guarantee the responsible plugin ID when multiple native plugins are loaded.
-A stable release therefore requires crash-injection evidence and an
-attribution design validated on both supported operating systems. Until that
-gate is satisfied, third-party native plugins remain trusted experimental
-extensions.
+The host cannot safely recover from such a native crash. It durably records
+each exact library-load, entry-point, cancellation, and shutdown boundary
+before entering foreign code, and keeps an `operation-active` context for an
+accepted asynchronous operation until completion. On the next start it
+discovers only sessions whose operating-system lock was released by process
+death and reports the manifest plugin ID plus active context. A report is
+acknowledged only after its diagnostic is emitted, so a restart at the recovery
+edge may repeat a diagnostic but cannot silently consume it.
+
+An `operation-active` report is correlation, not proof that the plugin caused
+the process death: unrelated host failure while an operation is pending
+produces the same context. Failed or malformed operation acceptance clears the
+context. Marker-free sessions (for example a host that died elsewhere during
+startup) do not name a plugin.
+
+Linux subprocess crash injection proves entry-point attribution across restart,
+asynchronous worker correlation, recovery-before-ack durability, and both
+unrelated-startup and unrelated-host-death controls. Equivalent crash injection
+and diagnostic validation on Windows remains a stable-release gate. Until that
+evidence and the other gates are satisfied, third-party native plugins remain
+trusted experimental extensions.

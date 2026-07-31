@@ -83,6 +83,17 @@ automatically restart a native provider. See
 [Release process and evidence](releasing.md) for the crash evidence required
 before a stable release.
 
+Before each native library-load, entry-point, cancellation, or shutdown call,
+the host durably records the manifest plugin ID and exact boundary. Accepted
+asynchronous work retains an `operation-active` context until its completion
+callback. A normal return or completion clears that record before host-side
+cleanup. If the process dies while a context is active, the next host start
+reports the stale record and acknowledges it only after emitting the
+diagnostic. `operation-active` is correlation, not proof of plugin fault,
+because an unrelated host failure can occur while plugin work is pending.
+Operating-system session locks keep concurrently running hosts from diagnosing
+one another, and a startup death outside a native context names no plugin.
+
 ## Typed Rust translation
 
 `aardvark-plugin-sdk::typed` is the Rust authoring interface. It provides owned

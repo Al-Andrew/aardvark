@@ -17,6 +17,10 @@ use aardvark_plugin_api::{
 use libloading::Library;
 use serde::Deserialize;
 
+mod crash_attribution;
+
+pub use crash_attribution::{AttributionError, CrashAttribution, CrashReport, NativeBoundary};
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -122,6 +126,7 @@ pub fn discover(root: &Path) -> Result<Vec<DiscoveredPlugin>, HostError> {
 
 #[derive(Debug)]
 pub enum HostError {
+    Attribution(AttributionError),
     InvalidManifest(String),
     IncompatibleAbi {
         min: u32,
@@ -144,6 +149,7 @@ pub enum HostError {
 impl fmt::Display for HostError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Attribution(source) => write!(formatter, "native crash attribution: {source}"),
             Self::InvalidManifest(message) => {
                 write!(formatter, "invalid plugin manifest: {message}")
             }
@@ -177,6 +183,7 @@ impl fmt::Display for HostError {
 impl Error for HostError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Attribution(source) => Some(source),
             Self::Io { source, .. } => Some(source),
             _ => None,
         }
@@ -200,6 +207,8 @@ struct PluginCalls {
     // Foreign plugin contexts are not assumed to be thread-safe. All calls
     // made through the safe host API are serialized on this gate.
     gate: Mutex<()>,
+    attribution: Option<CrashAttribution>,
+    plugin_id: String,
 }
 
 impl Drop for PluginCalls {
@@ -210,9 +219,19 @@ impl Drop for PluginCalls {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(shutdown) = self.shutdown {
+            let attribution = self
+                .attribution
+                .as_ref()
+                .map(|tracker| tracker.enter(&self.plugin_id, NativeBoundary::Shutdown))
+                .transpose()
+                .ok()
+                .flatten();
             // SAFETY: The validated plugin context remains process-lifetime,
             // and this is its final serialized host call.
             unsafe { shutdown(self.context as *mut _) };
+            if let Some(attribution) = attribution {
+                let _ = attribution.returned();
+            }
         }
     }
 }
@@ -221,6 +240,22 @@ impl LoadedPlugin {
     /// Load and negotiate a native plugin on Linux or Windows.
     #[allow(unsafe_code)]
     pub fn load(plugin: &DiscoveredPlugin) -> Result<Self, HostError> {
+        Self::load_inner(plugin, None)
+    }
+
+    /// Loads a plugin while durably attributing process-fatal native calls.
+    pub fn load_attributed(
+        plugin: &DiscoveredPlugin,
+        attribution: &CrashAttribution,
+    ) -> Result<Self, HostError> {
+        Self::load_inner(plugin, Some(attribution.clone()))
+    }
+
+    #[allow(unsafe_code)]
+    fn load_inner(
+        plugin: &DiscoveredPlugin,
+        attribution: Option<CrashAttribution>,
+    ) -> Result<Self, HostError> {
         if !plugin.manifest.is_host_compatible() {
             return Err(HostError::IncompatibleAbi {
                 min: plugin.manifest.abi.min,
@@ -238,8 +273,16 @@ impl LoadedPlugin {
         };
         let library_path = plugin.directory.join(library_name);
         // SAFETY: Loading native code is the explicit trusted-plugin boundary.
-        let library = unsafe { Library::new(&library_path) }
-            .map_err(|source| HostError::Library(source.to_string()))?;
+        let _load_attribution = attribution
+            .as_ref()
+            .map(|tracker| tracker.enter(&plugin.manifest.id, NativeBoundary::LibraryLoad))
+            .transpose()
+            .map_err(HostError::Attribution)?;
+        let library = unsafe { Library::new(&library_path) };
+        if let Some(attribution) = _load_attribution {
+            attribution.returned().map_err(HostError::Attribution)?;
+        }
+        let library = library.map_err(|source| HostError::Library(source.to_string()))?;
         // SAFETY: Symbol bytes are NUL terminated and the manifest opts into v0.
         let entry = unsafe { library.get::<PluginEntry>(ENTRY_POINT_SYMBOL) }
             .map_err(|source| HostError::Library(source.to_string()))?;
@@ -248,8 +291,17 @@ impl LoadedPlugin {
             _reserved: 0,
         };
         // SAFETY: Trusted entry point is called with a valid table for this call.
+        let _entry_attribution = attribution
+            .as_ref()
+            .map(|tracker| tracker.enter(&plugin.manifest.id, NativeBoundary::EntryPoint))
+            .transpose()
+            .map_err(HostError::Attribution)?;
         let api = unsafe { entry(&host) };
-        let validated = validate_api(api)?;
+        let validated = validate_api(api);
+        if let Some(attribution) = _entry_attribution {
+            attribution.returned().map_err(HostError::Attribution)?;
+        }
+        let validated = validated?;
         if validated.id != plugin.manifest.id {
             return Err(HostError::PluginIdMismatch {
                 manifest: plugin.manifest.id.clone(),
@@ -268,6 +320,8 @@ impl LoadedPlugin {
                 start_operation: validated.start_operation,
                 cancel_operation: validated.cancel_operation,
                 gate: Mutex::new(()),
+                attribution,
+                plugin_id: plugin.manifest.id.clone(),
             }),
             id: plugin.manifest.id.clone(),
             capabilities: validated.capabilities,
@@ -295,6 +349,14 @@ impl LoadedPlugin {
                 completion: None,
             }),
             completed: Condvar::new(),
+            attribution: Mutex::new(
+                self.calls
+                    .attribution
+                    .as_ref()
+                    .map(|tracker| tracker.enter(&self.id, NativeBoundary::OperationActive))
+                    .transpose()
+                    .map_err(HostError::Attribution)?,
+            ),
         });
         let callback_owner = Box::new(Arc::clone(&state));
         let context = Box::into_raw(callback_owner).cast();
@@ -327,12 +389,32 @@ impl LoadedPlugin {
             )
         };
         if !status.is_ok() {
+            if let Some(attribution) = state
+                .attribution
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                attribution.returned().map_err(HostError::Attribution)?;
+            }
             // SAFETY: The plugin did not accept the operation, so it cannot use
             // or free this callback context.
             unsafe { drop(Box::from_raw(context.cast::<Arc<OperationState>>())) };
             return Err(HostError::StartFailed(status));
         }
         if handle == 0 {
+            if let Some(attribution) = state
+                .attribution
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                attribution.returned().map_err(HostError::Attribution)?;
+            }
+            // SAFETY: An accepted operation must return a non-zero handle. With
+            // no valid operation identity, the plugin cannot lawfully retain or
+            // invoke the callback context.
+            unsafe { drop(Box::from_raw(context.cast::<Arc<OperationState>>())) };
             return Err(HostError::MalformedPlugin(
                 "accepted operation returned a zero handle",
             ));
@@ -428,6 +510,7 @@ struct OperationInner {
 struct OperationState {
     inner: Mutex<OperationInner>,
     completed: Condvar,
+    attribution: Mutex<Option<crash_attribution::NativeCallGuard>>,
 }
 
 pub struct Operation {
@@ -448,9 +531,19 @@ impl Operation {
             .gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _attribution = self
+            .calls
+            .attribution
+            .as_ref()
+            .map(|tracker| tracker.enter(&self.calls.plugin_id, NativeBoundary::CancelOperation))
+            .transpose()
+            .map_err(HostError::Attribution)?;
         // SAFETY: The function and process-lifetime context were validated.
         let status =
             unsafe { (self.calls.cancel_operation)(self.calls.context as *mut _, self.handle) };
+        if let Some(attribution) = _attribution {
+            attribution.returned().map_err(HostError::Attribution)?;
+        }
         if status.is_ok() {
             Ok(())
         } else {
@@ -527,6 +620,14 @@ unsafe extern "C" fn completion_callback(
     let state = unsafe { Box::from_raw(context.cast::<Arc<OperationState>>()) };
     let payload = copy_callback_span(payload);
     let error = String::from_utf8_lossy(&copy_callback_span(error)).into_owned();
+    if let Some(attribution) = state
+        .attribution
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    {
+        let _ = attribution.returned();
+    }
     {
         let mut inner = state
             .inner

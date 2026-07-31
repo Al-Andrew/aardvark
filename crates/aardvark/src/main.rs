@@ -7,7 +7,9 @@ use std::{
 
 use aardvark::{
     execute_file_operation, execute_navigation, load_local_snapshot,
-    native_locations::{production_location_runtime, verify_native_plugin_package},
+    native_locations::{
+        production_location_runtime_with_attribution, verify_native_plugin_package_with_attribution,
+    },
     scripting::{ScriptEffect, ScriptHost},
     shell::{DisabledClipboard, ShellComposition},
 };
@@ -23,7 +25,7 @@ use aardvark_terminal::{
     state::{GridSize, TerminalState, TerminalStateEngine},
 };
 use aardvark_tui::{
-    config::{Config, PlatformConfigPaths},
+    config::{Config, ConfigPathProvider, PlatformConfigPaths},
     input::{InputContext, InputDispatch, ScriptPromptResponse, ShellViewport},
     render,
 };
@@ -51,6 +53,7 @@ async fn main() {
 }
 
 async fn run() -> AppResult<()> {
+    let attribution = start_crash_attribution();
     let mut arguments = std::env::args_os();
     let _program = arguments.next();
     let argument = arguments.next();
@@ -60,7 +63,7 @@ async fn run() -> AppResult<()> {
     match argument.as_deref() {
         Some(argument) if argument == "--smoke-test" => return smoke_test(),
         Some(argument) if argument == "--package-smoke-test" => {
-            return package_smoke_test();
+            return package_smoke_test(attribution.as_ref());
         }
         Some(_) => return Err("usage: aardvark [--smoke-test|--package-smoke-test]".into()),
         None => {}
@@ -70,7 +73,45 @@ async fn run() -> AppResult<()> {
         return smoke_test();
     }
 
-    run_interactive().await
+    run_interactive(attribution.as_ref()).await
+}
+
+fn start_crash_attribution() -> Option<aardvark_plugin_host::CrashAttribution> {
+    let root = std::env::var_os("AARDVARK_CRASH_STATE_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            PlatformConfigPaths
+                .config_dir()
+                .ok()
+                .map(|directory| directory.join("native-plugin-crashes"))
+        })?;
+    match aardvark_plugin_host::CrashAttribution::start(&root) {
+        Ok((attribution, reports)) => {
+            let stderr = io::stderr();
+            let mut diagnostic = stderr.lock();
+            for report in reports {
+                if writeln!(
+                    diagnostic,
+                    "aardvark: previous host terminated with native plugin {:?} context active: {}",
+                    report.plugin_id, report.boundary,
+                )
+                .is_ok()
+                    && let Err(error) = attribution.acknowledge(&report)
+                {
+                    let _ = writeln!(
+                        diagnostic,
+                        "aardvark: could not acknowledge native plugin diagnostic: {error}"
+                    );
+                }
+            }
+            drop(diagnostic);
+            Some(attribution)
+        }
+        Err(error) => {
+            eprintln!("aardvark: native plugin crash attribution unavailable: {error}");
+            None
+        }
+    }
 }
 
 fn smoke_test() -> AppResult<()> {
@@ -81,7 +122,9 @@ fn smoke_test() -> AppResult<()> {
     Ok(())
 }
 
-fn package_smoke_test() -> AppResult<()> {
+fn package_smoke_test(
+    attribution: Option<&aardvark_plugin_host::CrashAttribution>,
+) -> AppResult<()> {
     let root = match std::env::var_os("AARDVARK_PLUGIN_DIR") {
         Some(root) => std::path::PathBuf::from(root),
         None => std::env::current_exe()?
@@ -89,7 +132,7 @@ fn package_smoke_test() -> AppResult<()> {
             .ok_or("packaged executable has no parent directory")?
             .join("plugins"),
     };
-    let plugins = verify_native_plugin_package(&root)?;
+    let plugins = verify_native_plugin_package_with_attribution(&root, attribution)?;
     let mut output = io::stdout().lock();
     writeln!(output, "Aardvark package: compatible")?;
     for plugin in plugins {
@@ -98,10 +141,12 @@ fn package_smoke_test() -> AppResult<()> {
     Ok(())
 }
 
-async fn run_interactive() -> AppResult<()> {
+async fn run_interactive(
+    attribution: Option<&aardvark_plugin_host::CrashAttribution>,
+) -> AppResult<()> {
     let mut config = Config::load_platform(&PlatformConfigPaths)?;
     let current_directory = std::env::current_dir()?;
-    let runtime = production_location_runtime()?;
+    let runtime = production_location_runtime_with_attribution(attribution)?;
     let initial = load_local_snapshot(&runtime, &current_directory).await?;
     let mut application = ApplicationState::new(initial.clone(), initial);
     let mut scripts = ScriptHost::new(ScriptLimits::default());

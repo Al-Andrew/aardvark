@@ -86,7 +86,24 @@ unsafe extern "C" fn start(
     let Some(complete) = callbacks.complete else {
         return Status(1);
     };
+    if cfg!(feature = "reject-operation") {
+        return Status(1);
+    }
+    if cfg!(feature = "zero-handle") {
+        *handle = 0;
+        return Status(0);
+    }
     *handle = 41;
+    if cfg!(feature = "abort-worker") {
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::process::abort();
+        });
+        return Status(0);
+    }
+    if cfg!(feature = "pending-operation") {
+        return Status(0);
+    }
     complete(
         callbacks.context,
         41,
@@ -129,6 +146,9 @@ static mut API: PluginApi = PluginApi {
 
 #[no_mangle]
 unsafe extern "C" fn aardvark_plugin_entry_v0(host: *const OldHostApi) -> *const PluginApi {
+    if cfg!(feature = "abort-entry") {
+        std::process::abort();
+    }
     if host.is_null()
         || (*host).header.abi_version != 0
         || (*host).header.size < std::mem::size_of::<OldHostApi>() as u32

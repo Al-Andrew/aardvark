@@ -8,6 +8,11 @@ publish = false
 crate-type = ["cdylib"]
 
 [features]
+abort-entry = []
+abort-worker = []
+pending-operation = []
+reject-operation = []
+zero-handle = []
 null-start = []
 
 [workspace]

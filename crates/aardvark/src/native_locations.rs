@@ -17,7 +17,7 @@ use aardvark_core::location::{
     SessionFuture,
 };
 use aardvark_plugin_api::capability;
-use aardvark_plugin_host::{HostError, LoadedPlugin, discover};
+use aardvark_plugin_host::{CrashAttribution, HostError, LoadedPlugin, discover};
 use aardvark_plugin_sdk::{
     PluginError, client,
     typed::{
@@ -47,8 +47,15 @@ const SMB_PLUGIN_ID: &str = "org.aardvark.smb";
 const PLUGIN_DIRECTORY_ENV: &str = "AARDVARK_PLUGIN_DIR";
 
 pub fn production_location_runtime() -> Result<LocationRuntime, NativeLocationError> {
+    production_location_runtime_with_attribution(None)
+}
+
+pub fn production_location_runtime_with_attribution(
+    attribution: Option<&CrashAttribution>,
+) -> Result<LocationRuntime, NativeLocationError> {
     if let Some(root) = std::env::var_os(PLUGIN_DIRECTORY_ENV) {
-        return load_native_location_runtime(Path::new(&root));
+        return load_native_location_runtime_inner(Path::new(&root), None, attribution)
+            .map(|(runtime, _)| runtime);
     }
     let bundled = std::env::current_exe()
         .map_err(|source| {
@@ -60,13 +67,15 @@ pub fn production_location_runtime() -> Result<LocationRuntime, NativeLocationEr
         .parent()
         .map(|parent| parent.join("plugins"));
     match bundled {
-        Some(root) if root.is_dir() => load_native_location_runtime(&root),
+        Some(root) if root.is_dir() => {
+            load_native_location_runtime_inner(&root, None, attribution).map(|(runtime, _)| runtime)
+        }
         _ => Ok(LocationRuntime::new()),
     }
 }
 
 pub fn load_native_location_runtime(root: &Path) -> Result<LocationRuntime, NativeLocationError> {
-    load_native_location_runtime_inner(root, None).map(|(runtime, _)| runtime)
+    load_native_location_runtime_inner(root, None, None).map(|(runtime, _)| runtime)
 }
 
 /// Loads and negotiates every native plugin in a packaged plugin directory.
@@ -77,6 +86,13 @@ pub fn load_native_location_runtime(root: &Path) -> Result<LocationRuntime, Nati
 /// point, ABI range, plugin ID, and capability declaration agrees with the
 /// packaged host.
 pub fn verify_native_plugin_package(root: &Path) -> Result<Vec<String>, NativeLocationError> {
+    verify_native_plugin_package_with_attribution(root, None)
+}
+
+pub fn verify_native_plugin_package_with_attribution(
+    root: &Path,
+    attribution: Option<&CrashAttribution>,
+) -> Result<Vec<String>, NativeLocationError> {
     let discovered = discover(root).map_err(NativeLocationError::Host)?;
     if discovered.is_empty() {
         return Err(NativeLocationError::EmptyPackage(root.to_owned()));
@@ -84,7 +100,7 @@ pub fn verify_native_plugin_package(root: &Path) -> Result<Vec<String>, NativeLo
     let mut loaded = Vec::with_capacity(discovered.len());
     for plugin in discovered {
         let id = plugin.manifest.id.clone();
-        LoadedPlugin::load(&plugin).map_err(|source| NativeLocationError::PackagePlugin {
+        load_plugin(&plugin, attribution).map_err(|source| NativeLocationError::PackagePlugin {
             plugin: id.clone(),
             source,
         })?;
@@ -102,7 +118,7 @@ pub fn load_native_ftp_location_runtime(
     connection: LocationConnection,
 ) -> Result<(LocationRuntime, NativeFtpLocation), NativeLocationError> {
     let (runtime, ftp) =
-        load_native_location_runtime_inner(root, Some((FTP_PLUGIN_ID, connection)))?;
+        load_native_location_runtime_inner(root, Some((FTP_PLUGIN_ID, connection)), None)?;
     Ok((
         runtime,
         ftp.ok_or(NativeLocationError::MissingPlugin(FTP_PLUGIN_ID))?,
@@ -118,7 +134,7 @@ pub fn load_native_smb_location_runtime(
     connection: LocationConnection,
 ) -> Result<(LocationRuntime, NativeSmbLocation), NativeLocationError> {
     let (runtime, remote) =
-        load_native_location_runtime_inner(root, Some((SMB_PLUGIN_ID, connection)))?;
+        load_native_location_runtime_inner(root, Some((SMB_PLUGIN_ID, connection)), None)?;
     let smb = remote.map(|location| NativeSmbLocation {
         identity: location.identity().clone(),
     });
@@ -131,6 +147,7 @@ pub fn load_native_smb_location_runtime(
 fn load_native_location_runtime_inner(
     root: &Path,
     remote_connection: Option<(&'static str, LocationConnection)>,
+    attribution: Option<&CrashAttribution>,
 ) -> Result<(LocationRuntime, Option<NativeFtpLocation>), NativeLocationError> {
     let mut runtime = LocationRuntime::new();
     let mut ftp_location = None;
@@ -151,7 +168,7 @@ fn load_native_location_runtime_inner(
             continue;
         }
         let plugin_id = discovered.manifest.id.clone();
-        let plugin = LoadedPlugin::load(&discovered).map_err(|source| {
+        let plugin = load_plugin(&discovered, attribution).map_err(|source| {
             NativeLocationError::PackagePlugin {
                 plugin: plugin_id,
                 source,
@@ -191,6 +208,16 @@ fn load_native_location_runtime_inner(
             .map_err(NativeLocationError::Runtime)?;
     }
     Ok((runtime, ftp_location))
+}
+
+fn load_plugin(
+    plugin: &aardvark_plugin_host::DiscoveredPlugin,
+    attribution: Option<&CrashAttribution>,
+) -> Result<LoadedPlugin, HostError> {
+    match attribution {
+        Some(attribution) => LoadedPlugin::load_attributed(plugin, attribution),
+        None => LoadedPlugin::load(plugin),
+    }
 }
 
 #[derive(Debug)]
