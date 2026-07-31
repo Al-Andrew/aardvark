@@ -58,14 +58,24 @@ async fn run() -> AppResult<()> {
     let _program = arguments.next();
     let argument = arguments.next();
     if arguments.next().is_some() {
-        return Err("usage: aardvark [--smoke-test|--package-smoke-test]".into());
+        return Err(
+            "usage: aardvark [--smoke-test|--package-smoke-test|--upgrade-smoke-test]".into(),
+        );
     }
     match argument.as_deref() {
         Some(argument) if argument == "--smoke-test" => return smoke_test(),
         Some(argument) if argument == "--package-smoke-test" => {
             return package_smoke_test(attribution.as_ref());
         }
-        Some(_) => return Err("usage: aardvark [--smoke-test|--package-smoke-test]".into()),
+        Some(argument) if argument == "--upgrade-smoke-test" => {
+            Config::load_platform(&PlatformConfigPaths)?;
+            return package_smoke_test(attribution.as_ref());
+        }
+        Some(_) => {
+            return Err(
+                "usage: aardvark [--smoke-test|--package-smoke-test|--upgrade-smoke-test]".into(),
+            );
+        }
         None => {}
     }
 

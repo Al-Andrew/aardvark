@@ -54,6 +54,15 @@ environment before launching interactively. Only plugins accepted by the
 compatibility policy in [Native plugins](native-plugins.md) are expected to
 survive an upgrade.
 
+Release operators can reproduce the Linux upgrade check with
+`scripts/rehearse-linux-upgrade.sh`: it launches distinct old and new package
+directories in old, new, old order against one compatible external-plugin
+directory and verifies the isolated configuration file remains byte-for-byte
+unchanged. It validates generated release metadata and rejects byte-identical
+old/new executables. The repository test covers the harness behavior only; a
+real prior-release → proposed-release → prior-release run and a Windows
+equivalent are still required before a stable release.
+
 ## Release status
 
 These artifacts are package candidates, not a declaration that native ABI v1

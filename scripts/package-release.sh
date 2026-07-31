@@ -35,6 +35,12 @@ fi
 
 mkdir "$package_root/plugins" "$package_root/docs"
 install -m 0755 target/release/aardvark "$package_root/aardvark"
+aardvark_sha256="$(sha256sum "$package_root/aardvark" | cut -d ' ' -f 1)"
+{
+  echo "version=${version}"
+  echo "target=x86_64-unknown-linux-gnu"
+  echo "aardvark_sha256=${aardvark_sha256}"
+} > "$package_root/release-metadata.txt"
 
 for plugin in archive ftp smb; do
   plugin_root="$package_root/plugins/org.aardvark.${plugin}"

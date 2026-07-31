@@ -17,6 +17,35 @@ cargo build --release --locked \
 scripts/package-release.sh dist
 ```
 
+Before promoting a Linux candidate, keep the previous and proposed packages in
+separate versioned directories and rehearse the same external ABI-v0 plugin and
+an isolated copy of the user's configuration through upgrade and rollback:
+
+```sh
+scripts/rehearse-linux-upgrade.sh \
+  /opt/aardvark/aardvark-0.0.9-x86_64-unknown-linux-gnu \
+  /opt/aardvark/aardvark-0.1.0-x86_64-unknown-linux-gnu \
+  /opt/aardvark/external-plugins \
+  /tmp/aardvark-rehearsal-config
+```
+
+The configuration root must already contain `aardvark/config.toml`. The script
+parses that configuration and loads real packaged plugin candidates through
+both hosts in old, new, old order, and fails if the configuration bytes change.
+It verifies each package's generated release metadata and executable checksum,
+requires different declared versions, and rejects byte-identical old/new host
+artifacts. Use copies of production configuration and external plugins, not the
+live directories.
+
+The automated integration test proves only the rehearsal script's validation,
+ordering, and configuration-preservation behavior. It does not substitute
+current binaries copied into differently named directories for cross-version
+evidence. Release evidence must retain the output, package metadata/checksums,
+external plugin manifest, and isolated configuration digest from a run using a
+genuine prior release package, the proposed current package, then the same
+prior package again. That real prior → current → prior operator run remains
+outstanding for AAR-16, as does the equivalent Windows run.
+
 On Windows, use
 `scripts/package-release.ps1 -OutputDirectory dist` after the
 equivalent Cargo build.
